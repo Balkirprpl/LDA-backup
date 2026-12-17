@@ -25,7 +25,7 @@ var config = {
     },
     scale: {
         mode: Phaser.Scale.FIT,
-        parent: "game",
+        parent: "main",
         autoCenter: Phaser.Scale.CENTER_BOTH,
       },
     scene: [start, main, gameover]

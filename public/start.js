@@ -79,7 +79,11 @@ start.create = function () {
         volume: 0.1,
         loop: true,
     });
-    music.play();
+    // Browsers block audio until a user gesture, so only start the music
+    // after the first click in the lobby.
+    this.input.once('pointerdown', function () {
+        music.play();
+    });
     this.add.image(512, 310, "background");
     space = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
 
@@ -115,7 +119,7 @@ start.create = function () {
 
     this.anims.create({
         key: "player1",
-        frames: this.anims.generateFrameNumbers("player2big", {
+        frames: this.anims.generateFrameNumbers("player1big", {
             start: 0,
             end: 14
         }),
@@ -124,7 +128,7 @@ start.create = function () {
     });
     this.anims.create({
         key: "player2",
-        frames: this.anims.generateFrameNumbers("player1big", {
+        frames: this.anims.generateFrameNumbers("player2big", {
             start: 0,
             end: 14
         }),

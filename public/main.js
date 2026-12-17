@@ -75,7 +75,6 @@ var ammosheet;
 var reload = false;
 var reloadtime = 176;
 var reloadshow;
-var firstshoot = true;
 //reticula
 var reticle;
 
@@ -98,33 +97,15 @@ var Bullet = new Phaser.Class({
     Extends: Phaser.GameObjects.Image,
 
     initialize: function Bullet(scene) {
-        if (firstshoot)
-        {
-            Phaser.GameObjects.Image.call(this, scene, -20, -20, "starblue");
-            this.speed = 0.6;
-            this.born = -100;
-            this.direction = 0;
-            this.xSpeed = 0;
-            this.ySpeed = 0;
-            this.setSize(15, 15);
-            this.setScale(0.17);
-            this.setOrigin(3);
-            firstshoot = false;
-        }
-
-        else
-        {
-            Phaser.GameObjects.Image.call(this, scene, -20, -20, "star");
-            this.speed = 0.4;
-            this.born = -600;
-            this.direction = 0;
-            this.xSpeed = 0;
-            this.ySpeed = 0;
-            this.setSize(15, 15);
-            this.setScale(0.17);
-            this.setOrigin(3);
-            firstshoot = true;
-            }
+        Phaser.GameObjects.Image.call(this, scene, -20, -20, "starblue");
+        this.speed = 0.6;
+        this.born = -100;
+        this.direction = 0;
+        this.xSpeed = 0;
+        this.ySpeed = 0;
+        this.setSize(15, 15);
+        this.setScale(0.17);
+        this.setOrigin(0.5);
     },
 
     // Fires a bullet from the player to the reticle

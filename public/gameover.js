@@ -48,7 +48,7 @@ gameover.create = function ()
 
     this.anims.create({
         key: "player1",
-        frames: this.anims.generateFrameNumbers("player2big", {
+        frames: this.anims.generateFrameNumbers("player1big", {
             start: 0,
             end: 14
         }),
@@ -57,7 +57,7 @@ gameover.create = function ()
     });
     this.anims.create({
         key: "player2",
-        frames: this.anims.generateFrameNumbers("player1big", {
+        frames: this.anims.generateFrameNumbers("player2big", {
             start: 0,
             end: 14
         }),

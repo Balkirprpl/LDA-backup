@@ -1,4 +1,5 @@
 const express = require("express");
+const path = require("path");
 const app = express();
 const server = require("http").Server(app);
 const io = require("socket.io").listen(server);
@@ -10,7 +11,7 @@ var user = {
 }
 var users = [];
 
-app.use("/", express.static(__dirname));
+app.use("/", express.static(path.join(__dirname, "public")));
 server.listen(port, () => console.log(`Server listening on port ${port}!`));
 
 io.on('connection', (socket) => {
@@ -25,23 +26,3 @@ io.on('connection', (socket) => {
         socket.broadcast.emit('player_ok', users);
     })
 });
-
-
-
-// const express = require("express");
-// const app = express();
-
-// app.use("/", express.static(__dirname));
-
-// io.on("connection", socket => {
-
-//   socket.on("notify", id => {
-//     socket.broadcast.emit("publish", "Novo jogador: " + id);
-//   });
-
-//   socket.on("movement", position => {
-//     socket.broadcast.emit("renderPlayer", position);
-//   })
-// });
-
-// server.listen(port, () => console.log(`Server listening on port ${port}!`));
