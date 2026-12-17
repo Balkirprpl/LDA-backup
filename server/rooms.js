@@ -12,12 +12,30 @@ const CODE_LEN = 5;
 // No ambiguous characters (0/O, 1/I/L) so codes are easy to share out loud.
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
+// Character roster (O3, D-a): exactly 2 selectable characters mapped to the
+// existing local sprite sheets. DUPLICATES ALLOWED — both players may pick the
+// same id; there is deliberately no exclusivity check.
+const ROSTER = {
+  player1: { id: "player1", sprite: "player1big" },
+  player2: { id: "player2", sprite: "player2big" },
+};
+
+// Match settings data shape (O3, D-b): reuse the LOCAL game's score/time model.
+// Local defaults live in public/start.js (pontos = 5 target score, step 5, max
+// 60; tempo = 60000ms time limit). Mirrored here, local scenes untouched.
+const DEFAULT_SETTINGS = { targetScore: 5, timeLimitMs: 60000 };
+
 class Room {
   constructor(code) {
     this.code = code;
     this.sockets = []; // socket ids, in join order; [0] is the creator/host
-    this.state = null; // authoritative sim snapshot — stubbed for O2, filled in O4+
-    this.settings = {}; // match settings (character picks etc.) — filled in O3+
+    // Per-player lobby state (O3): socketId -> { character, ready }. The sim
+    // (O4+) will read these character picks when spinning up Room.state.
+    this.players = {};
+    this.state = null; // authoritative sim snapshot — stubbed, filled in O4+
+    // Match settings (O3, D-b): score/time, host-controlled. Seeded from the
+    // local game's defaults.
+    this.settings = { ...DEFAULT_SETTINGS };
     this.status = "lobby"; // "lobby" | "in_progress" | "finished"
   }
 
@@ -38,11 +56,37 @@ class Room {
   }
 
   add(id) {
-    if (!this.hasSocket(id)) this.sockets.push(id);
+    if (!this.hasSocket(id)) {
+      this.sockets.push(id);
+      this.players[id] = { character: null, ready: false };
+    }
   }
 
   remove(id) {
     this.sockets = this.sockets.filter((s) => s !== id);
+    delete this.players[id];
+  }
+
+  // Slot index (0 = host) of a socket, or -1 if not a member.
+  slotOf(id) {
+    return this.sockets.indexOf(id);
+  }
+
+  // Public picks snapshot in slot order — no socket ids leaked to clients.
+  playerList() {
+    return this.sockets.map((id, slot) => ({
+      slot,
+      character: this.players[id].character,
+      ready: this.players[id].ready,
+    }));
+  }
+
+  // Both slots filled, each has picked a character and confirmed ready.
+  bothReady() {
+    return (
+      this.count === MAX_PLAYERS &&
+      this.sockets.every((id) => this.players[id].character && this.players[id].ready)
+    );
   }
 }
 
@@ -73,6 +117,15 @@ class RoomManager {
     return this.rooms.get(code);
   }
 
+  // Find the room a given socket currently belongs to (membership is unique in
+  // this model — a socket is only ever in one room), or null.
+  findBySocket(socketId) {
+    for (const room of this.rooms.values()) {
+      if (room.hasSocket(socketId)) return room;
+    }
+    return null;
+  }
+
   delete(code) {
     this.rooms.delete(code);
   }
@@ -90,6 +143,19 @@ class RoomManager {
       }
     }
     return affected;
+  }
+}
+
+// Emit both_ready to the whole room once both players have picked a character
+// and confirmed ready. This is the "match can start" signal; O4 will consume it
+// to flip status lobby->in_progress and spin up the sim loop (no loop yet).
+function maybeBothReady(io, room) {
+  if (room.bothReady()) {
+    io.to(room.code).emit("both_ready", {
+      code: room.code,
+      players: room.playerList(),
+      settings: room.settings,
+    });
   }
 }
 
@@ -137,6 +203,87 @@ function registerRoomHandlers(io, socket, manager) {
     io.to(code).emit("room_ready", { code, players: room.count });
   });
 
+  // select_character {id}: store the per-player pick. Duplicates allowed (both
+  // players may pick the same id — no exclusivity check). Explicit errors for
+  // malformed payload / unknown id, consistent with O2's room_error style.
+  socket.on("select_character", (payload) => {
+    const room = manager.findBySocket(socket.id);
+    if (!room) {
+      socket.emit("room_error", { reason: "not_in_room" });
+      return;
+    }
+    const id = payload && typeof payload.id === "string" ? payload.id : null;
+    if (!id) {
+      socket.emit("room_error", { reason: "malformed" });
+      return;
+    }
+    if (!ROSTER[id]) {
+      socket.emit("room_error", { reason: "invalid_character", id });
+      return;
+    }
+    room.players[socket.id].character = id;
+    // A character change un-confirms readiness so both_ready can't fire on a
+    // stale pick.
+    room.players[socket.id].ready = false;
+    io.to(room.code).emit("character_selected", { code: room.code, players: room.playerList() });
+    maybeBothReady(io, room);
+  });
+
+  // player_ready {ready?}: confirm (or clear) readiness. Requires a character
+  // first. both_ready fires once both players are ready.
+  socket.on("player_ready", (payload) => {
+    const room = manager.findBySocket(socket.id);
+    if (!room) {
+      socket.emit("room_error", { reason: "not_in_room" });
+      return;
+    }
+    const me = room.players[socket.id];
+    if (!me.character) {
+      socket.emit("room_error", { reason: "no_character" });
+      return;
+    }
+    me.ready = payload && typeof payload.ready === "boolean" ? payload.ready : true;
+    io.to(room.code).emit("character_selected", { code: room.code, players: room.playerList() });
+    maybeBothReady(io, room);
+  });
+
+  // set_settings {targetScore?, timeLimitMs?}: HOST-only. Validates against the
+  // local score/time model and echoes the merged settings to both players.
+  socket.on("set_settings", (payload) => {
+    const room = manager.findBySocket(socket.id);
+    if (!room) {
+      socket.emit("room_error", { reason: "not_in_room" });
+      return;
+    }
+    if (room.slotOf(socket.id) !== 0) {
+      socket.emit("room_error", { reason: "not_host" });
+      return;
+    }
+    if (!payload || typeof payload !== "object") {
+      socket.emit("room_error", { reason: "malformed" });
+      return;
+    }
+    const next = { ...room.settings };
+    if ("targetScore" in payload) {
+      const v = payload.targetScore;
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > 60) {
+        socket.emit("room_error", { reason: "malformed" });
+        return;
+      }
+      next.targetScore = v;
+    }
+    if ("timeLimitMs" in payload) {
+      const v = payload.timeLimitMs;
+      if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
+        socket.emit("room_error", { reason: "malformed" });
+        return;
+      }
+      next.timeLimitMs = v;
+    }
+    room.settings = next;
+    io.to(room.code).emit("settings_updated", { code: room.code, settings: room.settings });
+  });
+
   // On disconnect, leave rooms and notify any surviving member; empty rooms are
   // garbage-collected by the manager.
   socket.on("disconnect", () => {
@@ -149,4 +296,12 @@ function registerRoomHandlers(io, socket, manager) {
   });
 }
 
-module.exports = { Room, RoomManager, registerRoomHandlers, MAX_PLAYERS, CODE_LEN };
+module.exports = {
+  Room,
+  RoomManager,
+  registerRoomHandlers,
+  MAX_PLAYERS,
+  CODE_LEN,
+  ROSTER,
+  DEFAULT_SETTINGS,
+};
