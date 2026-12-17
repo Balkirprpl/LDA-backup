@@ -7,6 +7,8 @@
 // Transport: socket.io's own rooms (socket.join(code)) scope broadcasts; the
 // Map<code, Room> here is the source of truth for membership/status.
 
+const sim = require("./sim");
+
 const MAX_PLAYERS = 2;
 const CODE_LEN = 5;
 // No ambiguous characters (0/O, 1/I/L) so codes are easy to share out loud.
@@ -147,16 +149,22 @@ class RoomManager {
 }
 
 // Emit both_ready to the whole room once both players have picked a character
-// and confirmed ready. This is the "match can start" signal; O4 will consume it
-// to flip status lobby->in_progress and spin up the sim loop (no loop yet).
+// and confirmed ready, then kick off the authoritative sim loop (O4).
+//
+// GUARDED on room.status: we only act while the room is still in "lobby". A
+// ready-toggle after the match has begun can re-satisfy bothReady(), but by
+// then status is "in_progress", so neither both_ready re-fires nor a second
+// loop starts (sim.startMatch is itself guarded too — belt and braces).
 function maybeBothReady(io, room) {
-  if (room.bothReady()) {
-    io.to(room.code).emit("both_ready", {
-      code: room.code,
-      players: room.playerList(),
-      settings: room.settings,
-    });
-  }
+  if (room.status !== "lobby") return;
+  if (!room.bothReady()) return;
+  io.to(room.code).emit("both_ready", {
+    code: room.code,
+    players: room.playerList(),
+    settings: room.settings,
+  });
+  // Flip lobby -> in_progress and spin up the 30Hz loop for this room.
+  sim.startMatch(io, room);
 }
 
 // Wire one connected socket's online-room events to the shared manager.
@@ -284,11 +292,22 @@ function registerRoomHandlers(io, socket, manager) {
     io.to(room.code).emit("settings_updated", { code: room.code, settings: room.settings });
   });
 
+  // player_input {up?,down?,left?,right?}: buffer this socket's LATEST movement
+  // intent (last-write-wins). High-frequency event: no error replies, and a
+  // socket not in a room is simply ignored. The 30Hz loop reads this buffer.
+  socket.on("player_input", (payload) => {
+    const room = manager.findBySocket(socket.id);
+    if (!room) return;
+    sim.bufferInput(room, socket.id, payload);
+  });
+
   // On disconnect, leave rooms and notify any surviving member; empty rooms are
-  // garbage-collected by the manager.
+  // garbage-collected by the manager. Any running sim loop for an affected room
+  // is stopped so no interval is orphaned (reconnect/resume is O8).
   socket.on("disconnect", () => {
     const affected = manager.leaveAll(socket.id);
     for (const room of affected) {
+      sim.stopMatch(room);
       if (room.count > 0) {
         io.to(room.code).emit("player_left", { code: room.code, players: room.count });
       }
