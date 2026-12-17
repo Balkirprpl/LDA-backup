@@ -9,6 +9,11 @@ const { Server } = require("socket.io");
 const io = new Server(server);
 const port = process.env.PORT || 3000;
 
+// Online private-room model (O2). Forked from the local lobby below; the
+// manager holds all shareable-code rooms for the authoritative build.
+const { RoomManager, registerRoomHandlers } = require("./server/rooms");
+const roomManager = new RoomManager();
+
 var user = {
     num_user: null,
     status: false
@@ -29,4 +34,7 @@ io.on('connection', (socket) => {
         socket.emit('player_ok', users);
         socket.broadcast.emit('player_ok', users);
     })
+
+    // Online private-room events (create_room / join_room / disconnect cleanup).
+    registerRoomHandlers(io, socket, roomManager);
 });
