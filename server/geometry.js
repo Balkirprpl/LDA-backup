@@ -82,7 +82,29 @@ const BLOCKERS = SOURCE.map(([name, cx, cy, w, h]) => ({
   bottom: cy + h / 2,
 }));
 
+// Player collision body (O5) — the SINGLE SOURCE OF TRUTH for the body half-
+// extents, shared by the sim's outer-bounds clamp, its obstacle resolution, and
+// (later) O6 combat hit-detection. Lives here, in the dependency-free geometry
+// module, so combat can `require("./geometry")` for both the blockers and the
+// body without pulling in the sim loop (which would risk a circular dep once
+// the sim requires the combat module).
+//
+// Faithful to the FROZEN local scene (public/main.js L296-305): the "dude"
+// sprite is created, then setScale(2), then setSize(11, 18, true). In Phaser
+// 3.19.0 Arcade physics the body TRACKS the sprite's scale —
+// Body.updateBounds() recomputes `width = sourceWidth * scaleX` every frame
+// (src/physics/arcade/Body.js L816-823) — so although setSize stores 11x18 at
+// scale 1 initially, the first preUpdate rescales it by 2. The EFFECTIVE in-game
+// body is therefore 22 x 36 px, i.e. half-extents 11 x 18 (halfWidth =
+// floor(22/2) = 11, halfHeight = floor(36/2) = 18 — the floor makes the half-
+// extents land exactly on the setSize numbers at scale 2). O4/O5 previously used
+// the full 34x40 sprite FRAME (half 17x20), which collided too fat — tighter
+// gaps than local, and would have inflated the O6 combat hitbox. This matches
+// local instead.
+const PLAYER_HALF = { w: 11, h: 18 };
+
 module.exports = {
   BLOCKERS,
+  PLAYER_HALF, // player body half-extents; the shared body constant (see above)
   SOURCE, // raw [name, cx, cy, w, h] rows, for tests / auditing the transcription
 };

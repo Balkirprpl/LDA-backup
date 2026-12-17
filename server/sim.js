@@ -24,7 +24,9 @@
 //   - cardinal move speed: 160 px/s   (local `x` / `xnegativo`)
 //   - diagonal per-axis:   113.137 px/s (local `xdiag`; = 160/sqrt(2), so the
 //     diagonal magnitude stays ~160, matching local)
-//   - player sprite "dude" 17x20 @ scale 2 => 34x40 body => half-extent 17x20
+//   - player body: local sets setScale(2) then setSize(11,18); Phaser's Arcade
+//     body tracks sprite scale, so the EFFECTIVE body is 22x36 => half-extent
+//     11x18 (shared PLAYER_HALF, defined in server/geometry.js — see there).
 //   - local spawns: player2 (WASD) at (100,340), player (arrows) at (924,340)
 //
 // NOTE: the local scenes do NOT setCollideWorldBounds on the players (only the
@@ -32,7 +34,7 @@
 // deliberately clamps — being authoritative is the point, and the O4 AC
 // requires that garbage input can never push a player outside the arena.
 
-const { BLOCKERS } = require("./geometry");
+const { BLOCKERS, PLAYER_HALF } = require("./geometry");
 
 const TICK_HZ = 30;
 const TICK_MS = 1000 / TICK_HZ; // ~33.33ms
@@ -41,7 +43,9 @@ const DT = 1 / TICK_HZ; // seconds advanced per tick
 const ARENA = { width: 1024, height: 620 };
 const SPEED = 160; // px/s, cardinal (local `x`)
 const DIAG = 113.137; // px/s per-axis on a diagonal (local `xdiag`)
-const PLAYER_HALF = { w: 17, h: 20 }; // half of the 34x40 dude body
+// PLAYER_HALF (body half-extents) is the shared body constant from geometry.js,
+// imported above and re-exported below so the sim's clamp + obstacle resolution
+// and O6 combat all use ONE definition. Effective body 22x36 => half 11x18.
 
 // Spawn by slot index (0 = host). Mirrors the local scene's two fixed spawns.
 const SPAWNS = [
