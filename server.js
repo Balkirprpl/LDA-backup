@@ -2,7 +2,11 @@ const express = require("express");
 const path = require("path");
 const app = express();
 const server = require("http").Server(app);
-const io = require("socket.io").listen(server);
+// socket.io v4: construct a Server instance. No CORS options needed — the
+// client bundle and game are served from this same origin (express.static +
+// the auto-served /socket.io/socket.io.js), so requests are same-origin.
+const { Server } = require("socket.io");
+const io = new Server(server);
 const port = process.env.PORT || 3000;
 
 var user = {
