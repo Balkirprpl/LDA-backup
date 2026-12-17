@@ -301,6 +301,32 @@ function registerRoomHandlers(io, socket, manager) {
     sim.bufferInput(room, socket.id, payload);
   });
 
+  // --- O6 combat inputs. All high-frequency / fire-and-forget: no error replies,
+  // a socket not in a room is silently ignored. aim is last-write-wins; fire and
+  // reload are edge triggers the 30Hz loop consumes. (Clients may instead fold
+  // aim/fire/reload into player_input — bufferInput handles that form too.)
+
+  // player_aim {a} | a : latest aim angle (radians, screen-space atan2(dy,dx)).
+  socket.on("player_aim", (payload) => {
+    const room = manager.findBySocket(socket.id);
+    if (!room) return;
+    sim.bufferAim(room, socket.id, payload);
+  });
+
+  // player_fire : pull the trigger once (server gates on ammo + reload).
+  socket.on("player_fire", () => {
+    const room = manager.findBySocket(socket.id);
+    if (!room) return;
+    sim.requestFire(room, socket.id);
+  });
+
+  // player_reload : begin a reload (server gates on ammo < clip, not reloading).
+  socket.on("player_reload", () => {
+    const room = manager.findBySocket(socket.id);
+    if (!room) return;
+    sim.requestReload(room, socket.id);
+  });
+
   // On disconnect, leave rooms and notify any surviving member; empty rooms are
   // garbage-collected by the manager. Any running sim loop for an affected room
   // is stopped so no interval is orphaned (reconnect/resume is O8).

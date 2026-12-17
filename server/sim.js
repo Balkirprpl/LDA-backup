@@ -34,7 +34,52 @@
 // deliberately clamps — being authoritative is the point, and the O4 AC
 // requires that garbage input can never push a player outside the arena.
 
-const { BLOCKERS, PLAYER_HALF } = require("./geometry");
+// O6 adds authoritative SYMMETRIC COMBAT on top of the movement sim: aim / fire
+// / ammo+reload / bullets / hit / hp / score / match-end, all inside the same
+// 30Hz tick. KEY MODEL DIFFERENCE from local: online combat is SYMMETRIC — BOTH
+// players aim+fire with their OWN mouse (the local game was asymmetric: a single
+// mouse drove one reticle and only player2 could be hit). So the server keeps a
+// per-player aim + ammo + hp, and every bullet can hit the OTHER player.
+//
+// COMBAT TUNING transcribed from the frozen local public/main.js:
+//   - bullet speed: local Bullet.speed = 0.6 px/ms -> 600 px/s, applied UNIFORMLY
+//     to every bullet (this is the fix for B2: local shared global hit flags
+//     across all bullets, giving inconsistent behaviour; here each bullet is
+//     independent at one speed).  (main.js L101, L117-123)
+//   - bullet lifetime: local born starts -100 and the bullet dies when born>300,
+//     i.e. 400ms of accumulated delta -> BULLET_LIFE_MS = 400. (main.js L102,L134)
+//   - muzzle: local fires from the shooter's CENTRE (setPosition(shooter.x,
+//     shooter.y)) along the aim; we do the same. Self-hit is never possible
+//     (the firer is skipped), so starting inside the firer's own body is fine.
+//   - ammo: baseline 6 (local `ammo = 6`). Fire needs ammo>=1 and not reloading.
+//     (main.js L72, L233)
+//   - reload: MANUAL (local presses ENTER), takes 176 update-frames; local runs
+//     ~60fps so that is 176*1000/60 = 2933ms -> RELOAD_MS. During a reload you
+//     cannot fire; on completion ammo returns to 6. (main.js L76, L688-704)
+//   - hp/lives: 3 (local `player2life = 3`); 3 hits -> respawn + a point for the
+//     shooter. (main.js L56, L721-748)
+//   - bullet-vs-world: platforms + pilars destroy bullets, the LAKE does NOT (no
+//     lake/bullet overlap in local) -> server/geometry.js BULLET_BLOCKERS.
+//
+// FLAGGED to supervisor (values NOT in local / ambiguities resolved here):
+//   * NO per-shot cooldown exists in local — fire rate is bounded only by the
+//     6-ammo clip + the ~2.93s manual reload. To stay authoritative we also cap
+//     fire at ONE bullet per tick (30/s) by consuming a single edge-triggered
+//     `fire` flag each tick; the ammo+reload cycle remains the real gate. This
+//     1/tick cap is an anti-spam measure, not a local value.
+//   * Local's reload only progresses while ENTER is NOT held (a quirk of its
+//     if/else-if); we drop that quirk — a reload, once started, always runs to
+//     completion after RELOAD_MS.
+//   * On a round reset (hp->0) we CLEAR all in-flight bullets so a stray shot
+//     can't instantly hit a just-respawned player. Local leaned on shared global
+//     flags instead; clearing is the clean authoritative equivalent.
+//   * timeLimitMs === 0 means NO time limit (mirrors local `if (tempo > 0)`).
+//   * On a time-limit finish with EQUAL scores the match is a tie: winner = null.
+//   * Bullets are modelled as a POINT for collision (local bullet is 15x15 at
+//     scale 0.17 ≈ 2.5px, negligible); movement is sub-stepped each tick so a
+//     fast bullet cannot tunnel through a thin pilar (48x7) or a player body.
+
+const { BLOCKERS, BULLET_BLOCKERS, PLAYER_HALF } = require("./geometry");
 
 const TICK_HZ = 30;
 const TICK_MS = 1000 / TICK_HZ; // ~33.33ms
@@ -52,6 +97,22 @@ const SPAWNS = [
   { x: 100, y: 340 }, // slot 0
   { x: 924, y: 340 }, // slot 1
 ];
+
+// --- Combat constants (O6), transcribed from local (see header note) ----------
+const MAX_AMMO = 6; // local `ammo = 6`
+const MAX_HP = 3; // local `player2life = 3`
+const BULLET_SPEED = 600; // px/s (local 0.6 px/ms)
+const BULLET_LIFE_MS = 400; // local born -100 -> dies at >300
+const RELOAD_MS = Math.round((176 * 1000) / 60); // 176 frames @60fps ≈ 2933ms
+// Bullet collision sub-step: advance in hops no larger than this so a fast
+// bullet (up to 600*DT≈20px/tick) cannot skip over a 7px-tall pilar or a player
+// body between tick boundaries.
+const BULLET_SUBSTEP_PX = 4;
+
+// Default facing per slot so a player who never moves their mouse still has a
+// sane aim: slot 0 spawns on the left looking right (0 rad), slot 1 on the right
+// looking left (π). Screen space is y-down, so aim is atan2(dy, dx).
+const DEFAULT_AIM = [0, Math.PI];
 
 // code -> { interval, tick } for every running match loop.
 const matches = new Map();
@@ -142,9 +203,164 @@ function step(room) {
   }
 }
 
+// --- Combat step (O6) ---------------------------------------------------------
+
+// Is the point (px, py) inside any bullet-blocking wall (platforms + pilars,
+// NOT lake)? Inclusive on the edges: a bullet grazing a wall face is stopped.
+function pointInBulletBlocker(px, py) {
+  for (const b of BULLET_BLOCKERS) {
+    if (px >= b.left && px <= b.right && py >= b.top && py <= b.bottom) return true;
+  }
+  return false;
+}
+
+// Does the point (px, py) land inside player p's body-rect (shared PLAYER_HALF)?
+function pointHitsBody(px, py, p) {
+  return (
+    Math.abs(px - p.sim.x) <= PLAYER_HALF.w && Math.abs(py - p.sim.y) <= PLAYER_HALF.h
+  );
+}
+
+// Spawn one bullet from a firing player along their current aim, if they have
+// ammo and are not reloading. Returns true iff a bullet was spawned.
+function fireBullet(room, slot, p) {
+  if (p.hp <= 0) return false; // dead bodies don't fire (shouldn't happen)
+  if (p.reloadRemainingMs > 0) return false; // locked out mid-reload
+  if (p.ammo < 1) return false; // empty clip
+  const a = typeof p.aim === "number" ? p.aim : DEFAULT_AIM[slot] || 0;
+  room.combat.bullets.push({
+    ownerSlot: slot,
+    x: p.sim.x,
+    y: p.sim.y,
+    vx: Math.cos(a) * BULLET_SPEED,
+    vy: Math.sin(a) * BULLET_SPEED,
+    lifeMs: BULLET_LIFE_MS,
+  });
+  p.ammo -= 1;
+  return true;
+}
+
+// Reset both players to their spawns and refill hp+ammo, and clear every
+// in-flight bullet. Used at the start of each round (after a point is scored).
+function respawnRound(room) {
+  room.sockets.forEach((id, slot) => {
+    const p = room.players[id];
+    if (!p) return;
+    const spawn = SPAWNS[slot] || SPAWNS[SPAWNS.length - 1];
+    p.sim = { x: spawn.x, y: spawn.y };
+    p.hp = MAX_HP;
+    p.ammo = MAX_AMMO;
+    p.reloadRemainingMs = 0;
+    p.pendingFire = false;
+    p.pendingReload = false;
+  });
+  room.combat.bullets = [];
+}
+
+// Highest-score slot, or null on a tie.
+function winnerSlot(scores) {
+  let best = -Infinity;
+  let winner = null;
+  let tie = false;
+  scores.forEach((s, slot) => {
+    if (s > best) {
+      best = s;
+      winner = slot;
+      tie = false;
+    } else if (s === best) {
+      tie = true;
+    }
+  });
+  return tie ? null : winner;
+}
+
+// Advance combat by one tick: reload timers, fire, bullets, hits, scoring. On a
+// kill the shooter is awarded a point and the round resets (unless the point
+// ends the match). Returns a match-over descriptor { reason, scores, winner }
+// when the target score is reached this tick, otherwise null. (The time-limit
+// check lives in the loop so it runs even on ticks with no combat.)
+function combatStep(room) {
+  const c = room.combat;
+
+  // 1) Per-player: advance reload, then process this tick's reload/fire edges.
+  room.sockets.forEach((id, slot) => {
+    const p = room.players[id];
+    if (!p) return;
+    if (p.reloadRemainingMs > 0) {
+      p.reloadRemainingMs -= TICK_MS;
+      if (p.reloadRemainingMs <= 0) {
+        p.reloadRemainingMs = 0;
+        p.ammo = MAX_AMMO;
+      }
+    }
+    if (p.pendingReload) {
+      p.pendingReload = false;
+      // Mirror local: only reload when below a full clip and not already doing so.
+      if (p.ammo < MAX_AMMO && p.reloadRemainingMs <= 0) {
+        p.reloadRemainingMs = RELOAD_MS;
+      }
+    }
+    if (p.pendingFire) {
+      p.pendingFire = false; // edge consumed: at most one shot per tick
+      fireBullet(room, slot, p);
+    }
+  });
+
+  // 2) Advance bullets with sub-stepped collision; collect kills.
+  const kills = []; // shooter slots whose shot dropped an opponent to 0 hp
+  const survivors = [];
+  for (const b of c.bullets) {
+    const dx = b.vx * DT;
+    const dy = b.vy * DT;
+    const dist = Math.hypot(dx, dy);
+    const steps = Math.max(1, Math.ceil(dist / BULLET_SUBSTEP_PX));
+    const sx = dx / steps;
+    const sy = dy / steps;
+    let consumed = false;
+    for (let i = 0; i < steps && !consumed; i++) {
+      b.x += sx;
+      b.y += sy;
+      if (pointInBulletBlocker(b.x, b.y)) {
+        consumed = true; // hit a wall -> destroyed
+        break;
+      }
+      // Hit test against every OTHER player (never the firer -> no self-hit).
+      for (let slot = 0; slot < room.sockets.length; slot++) {
+        if (slot === b.ownerSlot) continue;
+        const victim = room.players[room.sockets[slot]];
+        if (!victim || victim.hp <= 0) continue;
+        if (pointHitsBody(b.x, b.y, victim)) {
+          victim.hp -= 1;
+          consumed = true; // one hit per bullet
+          if (victim.hp <= 0) kills.push(b.ownerSlot);
+          break;
+        }
+      }
+    }
+    if (!consumed) {
+      b.lifeMs -= TICK_MS;
+      if (b.lifeMs > 0) survivors.push(b);
+    }
+  }
+  c.bullets = survivors;
+
+  // 3) Scoring. Each kill awards the shooter a point. The first point that
+  //    reaches the target ends the match; otherwise the round resets.
+  for (const shooterSlot of kills) {
+    c.scores[shooterSlot] = (c.scores[shooterSlot] || 0) + 1;
+    if (c.targetScore > 0 && c.scores[shooterSlot] >= c.targetScore) {
+      return { reason: "score", scores: c.scores.slice(), winner: shooterSlot };
+    }
+    respawnRound(room);
+  }
+  return null;
+}
+
 // Build the full-state snapshot. Players are exposed BY SLOT INDEX — never any
-// socket id (keeps O3's convention). bullets is empty until O6.
+// socket id (keeps O3's convention). bullets carry the owner SLOT only (same
+// convention), plus position; scores are by slot.
 function snapshot(room, tick) {
+  const c = room.combat;
   return {
     tick,
     players: room.sockets.map((id, slot) => {
@@ -154,18 +370,66 @@ function snapshot(room, tick) {
         character: p.character,
         x: round2(p.sim.x),
         y: round2(p.sim.y),
+        aim: typeof p.aim === "number" ? round2(p.aim) : 0,
+        hp: p.hp,
+        ammo: p.ammo,
+        reloading: p.reloadRemainingMs > 0,
       };
     }),
-    bullets: [],
+    bullets: c ? c.bullets.map((b) => ({ slot: b.ownerSlot, x: round2(b.x), y: round2(b.y) })) : [],
+    scores: c ? c.scores.slice() : [],
   };
+}
+
+// Coerce an aim value into a finite angle in radians, or null if unusable.
+// Accepts a bare number, or an object carrying `a` / `aim` / `angle`. Anything
+// else (NaN, Infinity, strings, missing) is rejected so the stored aim is never
+// corrupted by garbage.
+function sanitizeAim(raw) {
+  let v = raw;
+  if (raw && typeof raw === "object") v = raw.a ?? raw.aim ?? raw.angle;
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
 }
 
 // Store a player's latest input (last-write-wins buffer). Safe to call before a
 // match starts; it just seeds the buffer the loop will read once it begins.
+// player_input may ALSO fold in aim/fire/reload for clients that send one
+// combined message; dedicated events (bufferAim/requestFire/requestReload) do
+// the same thing for clients that split them out.
 function bufferInput(room, socketId, raw) {
   const p = room.players[socketId];
   if (!p) return;
   p.input = sanitizeInput(raw);
+  if (raw && typeof raw === "object") {
+    if ("aim" in raw) bufferAim(room, socketId, raw.aim);
+    if (raw.fire === true) requestFire(room, socketId);
+    if (raw.reload === true) requestReload(room, socketId);
+  }
+}
+
+// Set a player's latest aim angle (last-write-wins). Ignored if unparseable so a
+// bad message leaves the previous good aim in place.
+function bufferAim(room, socketId, raw) {
+  const p = room.players[socketId];
+  if (!p) return;
+  const a = sanitizeAim(raw);
+  if (a !== null) p.aim = a;
+}
+
+// Edge-triggered fire request: set a sticky flag the next tick consumes exactly
+// once (so a burst of fire messages inside one tick still only spends one ammo,
+// and a flag set between ticks is never lost). Harmless before a match starts.
+function requestFire(room, socketId) {
+  const p = room.players[socketId];
+  if (!p) return;
+  p.pendingFire = true;
+}
+
+// Edge-triggered reload request: the next tick starts a reload if eligible.
+function requestReload(room, socketId) {
+  const p = room.players[socketId];
+  if (!p) return;
+  p.pendingReload = true;
 }
 
 // Start the authoritative loop for a room. GUARDED so a re-fired both_ready (a
@@ -178,18 +442,51 @@ function startMatch(io, room) {
 
   room.status = "in_progress";
 
-  // Seed authoritative positions by slot and ensure an input buffer exists.
+  // Seed authoritative positions + combat state by slot. Settings come from the
+  // O3 room model (host-controlled targetScore / timeLimitMs).
+  const settings = room.settings || {};
+  room.combat = {
+    bullets: [],
+    scores: room.sockets.map(() => 0), // by slot
+    targetScore: typeof settings.targetScore === "number" ? settings.targetScore : 0,
+    timeLimitMs: typeof settings.timeLimitMs === "number" ? settings.timeLimitMs : 0,
+    startMs: Date.now(),
+  };
   room.sockets.forEach((id, slot) => {
     const spawn = SPAWNS[slot] || SPAWNS[SPAWNS.length - 1];
-    room.players[id].sim = { x: spawn.x, y: spawn.y };
-    if (!room.players[id].input) room.players[id].input = { ...ZERO_INPUT };
+    const p = room.players[id];
+    p.sim = { x: spawn.x, y: spawn.y };
+    if (!p.input) p.input = { ...ZERO_INPUT };
+    if (typeof p.aim !== "number") p.aim = DEFAULT_AIM[slot] || 0;
+    p.hp = MAX_HP;
+    p.ammo = MAX_AMMO;
+    p.reloadRemainingMs = 0;
+    p.pendingFire = false;
+    p.pendingReload = false;
   });
 
   const entry = { interval: null, tick: 0 };
   entry.interval = setInterval(() => {
     entry.tick += 1;
-    step(room);
+    step(room); // movement (O4/O5)
+
+    // Combat (O6). A kill that reaches the target score ends the match here;
+    // otherwise check the wall-clock time limit (0 = unlimited, as local).
+    let over = combatStep(room);
+    if (!over && room.combat.timeLimitMs > 0) {
+      if (Date.now() - room.combat.startMs >= room.combat.timeLimitMs) {
+        over = { reason: "time", scores: room.combat.scores.slice(), winner: winnerSlot(room.combat.scores) };
+      }
+    }
+
+    // Always ship the post-tick snapshot so clients see the final frame.
     io.to(room.code).emit("snapshot", snapshot(room, entry.tick));
+
+    if (over) {
+      room.status = "finished";
+      io.to(room.code).emit("match_over", { code: room.code, ...over });
+      stopMatch(room); // reuse O4 teardown — clears THIS interval, no orphan
+    }
   }, TICK_MS);
 
   matches.set(room.code, entry);
@@ -216,16 +513,27 @@ module.exports = {
   startMatch,
   stopMatch,
   bufferInput,
+  bufferAim,
+  requestFire,
+  requestReload,
   isRunning,
   // internals exposed for tests / later phases
   sanitizeInput,
+  sanitizeAim,
   velocityFor,
   overlaps,
   resolveAxis,
   step,
+  combatStep,
+  fireBullet,
+  respawnRound,
+  winnerSlot,
+  pointInBulletBlocker,
+  pointHitsBody,
   snapshot,
   matches,
   BLOCKERS,
+  BULLET_BLOCKERS,
   TICK_HZ,
   TICK_MS,
   DT,
@@ -234,4 +542,9 @@ module.exports = {
   DIAG,
   PLAYER_HALF,
   SPAWNS,
+  MAX_AMMO,
+  MAX_HP,
+  BULLET_SPEED,
+  BULLET_LIFE_MS,
+  RELOAD_MS,
 };

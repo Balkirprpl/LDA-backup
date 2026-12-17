@@ -82,6 +82,18 @@ const BLOCKERS = SOURCE.map(([name, cx, cy, w, h]) => ({
   bottom: cy + h / 2,
 }));
 
+// BULLET collision geometry (O6) — a SUBSET of BLOCKERS. Transcribed from the
+// frozen local scene: bullets overlap ONLY platforms and pilars
+//     this.physics.add.overlap(platforms, playerBullets, hitparede); // main.js L509
+//     this.physics.add.overlap(pilars,    playerBullets, hitparede); // main.js L510
+// There is deliberately NO `overlap(lake, playerBullets)` in the local scene, so
+// bullets fly OVER the lake even though PLAYERS cannot walk into it. That is the
+// key asymmetry between movement-collision (BLOCKERS, lake included) and
+// bullet-collision (BULLET_BLOCKERS, lake EXCLUDED). The lake rects all have
+// names beginning "lake"; everything else (ground / groundvert / pilar) blocks
+// bullets.
+const BULLET_BLOCKERS = BLOCKERS.filter((b) => !b.name.startsWith("lake"));
+
 // Player collision body (O5) — the SINGLE SOURCE OF TRUTH for the body half-
 // extents, shared by the sim's outer-bounds clamp, its obstacle resolution, and
 // (later) O6 combat hit-detection. Lives here, in the dependency-free geometry
@@ -105,6 +117,7 @@ const PLAYER_HALF = { w: 11, h: 18 };
 
 module.exports = {
   BLOCKERS,
+  BULLET_BLOCKERS, // platforms + pilars only (NO lake) — the O6 bullet-vs-world set
   PLAYER_HALF, // player body half-extents; the shared body constant (see above)
   SOURCE, // raw [name, cx, cy, w, h] rows, for tests / auditing the transcription
 };
