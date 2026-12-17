@@ -5,8 +5,15 @@
 // Each tick the server reads every player's LATEST buffered input, advances
 // positions with the LOCAL game's tuning, clamps to the arena bounds, and
 // broadcasts a FULL-state snapshot to the room. No deltas, no client
-// prediction (accepted architecture). Combat/bullets are O6; map platform
-// collision is O5 — here we only clamp to the outer arena rectangle.
+// prediction (accepted architecture). Combat/bullets are O6.
+//
+// O5 adds authoritative MAP COLLISION on top of O4's outer-bounds clamp: the
+// platform/pilar/lake rects from the frozen local scene (server/geometry.js)
+// are solid OBSTACLES. The game is TOP-DOWN (no gravity, no jump — see tuning
+// note below), so these are blockers you cannot walk into, not floors you land
+// on. Resolution is per-axis AABB (move X, reject into blockers, then move Y),
+// which stops a body-rect at the obstacle boundary while still letting it slide
+// along a wall. Snapshot shape is unchanged.
 //
 // TUNING is transcribed from the (read-only, frozen) local scene public/main.js
 // and public/index.js:
@@ -24,6 +31,8 @@
 // reticle), so locally a player can wander off-screen. The authoritative server
 // deliberately clamps — being authoritative is the point, and the O4 AC
 // requires that garbage input can never push a player outside the arena.
+
+const { BLOCKERS } = require("./geometry");
 
 const TICK_HZ = 30;
 const TICK_MS = 1000 / TICK_HZ; // ~33.33ms
@@ -73,14 +82,59 @@ function velocityFor(input) {
   return { vx: dx * SPEED, vy: dy * SPEED };
 }
 
-// Advance every player in the room by one tick, in place, and clamp to bounds.
+// Does the player body-rect centered at (cx, cy) overlap blocker b? Half-open
+// on purpose: a body resting exactly against a boundary (edges touching) is NOT
+// overlapping, so resolution can park it flush on the edge without re-colliding.
+function overlaps(cx, cy, b) {
+  return (
+    cx - PLAYER_HALF.w < b.right &&
+    cx + PLAYER_HALF.w > b.left &&
+    cy - PLAYER_HALF.h < b.bottom &&
+    cy + PLAYER_HALF.h > b.top
+  );
+}
+
+// Resolve one axis of movement against every blocker. `axis` is "x" or "y";
+// `cur` is the already-resolved position on the OTHER axis (so each axis is
+// tested independently, which is what gives wall-sliding). `want` is the clamped
+// target on this axis and `v` its signed velocity. Returns the position pushed
+// back to the nearest blocker boundary if the move would enter one.
+function resolveAxis(axis, want, cur, v) {
+  if (v === 0) return want; // no motion on this axis -> nothing to reject
+  let pos = want;
+  for (const b of BLOCKERS) {
+    const cx = axis === "x" ? pos : cur;
+    const cy = axis === "x" ? cur : pos;
+    if (!overlaps(cx, cy, b)) continue;
+    if (axis === "x") {
+      // moving right -> stop at the blocker's LEFT face; left -> its RIGHT face.
+      pos = v > 0 ? Math.min(pos, b.left - PLAYER_HALF.w) : Math.max(pos, b.right + PLAYER_HALF.w);
+    } else {
+      pos = v > 0 ? Math.min(pos, b.top - PLAYER_HALF.h) : Math.max(pos, b.bottom + PLAYER_HALF.h);
+    }
+  }
+  return pos;
+}
+
+// Advance every player in the room by one tick, in place. Each axis is clamped
+// to the outer arena bounds (O4), then rejected out of any map blocker (O5).
 function step(room) {
   for (const id of room.sockets) {
     const p = room.players[id];
     if (!p || !p.sim) continue;
     const { vx, vy } = velocityFor(p.input || ZERO_INPUT);
-    p.sim.x = clamp(p.sim.x + vx * DT, PLAYER_HALF.w, ARENA.width - PLAYER_HALF.w);
-    p.sim.y = clamp(p.sim.y + vy * DT, PLAYER_HALF.h, ARENA.height - PLAYER_HALF.h);
+
+    // X first, against the current Y; then Y against the resolved X. Doing them
+    // separately (not as a single diagonal move) lets a body slide along a wall
+    // instead of sticking when only one axis is blocked.
+    const wantX = clamp(p.sim.x + vx * DT, PLAYER_HALF.w, ARENA.width - PLAYER_HALF.w);
+    const nextX = resolveAxis("x", wantX, p.sim.y, vx);
+
+    const wantY = clamp(p.sim.y + vy * DT, PLAYER_HALF.h, ARENA.height - PLAYER_HALF.h);
+    const nextY = resolveAxis("y", wantY, nextX, vy);
+
+    p.sim.x = nextX;
+    p.sim.y = nextY;
   }
 }
 
@@ -162,9 +216,12 @@ module.exports = {
   // internals exposed for tests / later phases
   sanitizeInput,
   velocityFor,
+  overlaps,
+  resolveAxis,
   step,
   snapshot,
   matches,
+  BLOCKERS,
   TICK_HZ,
   TICK_MS,
   DT,
