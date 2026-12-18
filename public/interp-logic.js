@@ -29,9 +29,11 @@
 //   - x, y        -> linear lerp (the whole point)
 //   - aim         -> SHORTEST-ARC angular lerp (so wrapping across ±π never spins)
 //   - boost       -> linear lerp (continuous 0..1 charge bar)
-//   - character/hp/ammo/reloading/scores -> taken from the TARGET snapshot
-//     (`next`): discrete values have nothing meaningful to tween, and sourcing
-//     them from the newer snapshot keeps the HUD from lagging a frame behind.
+//   - character/hp/ammo/reloading/swingCooldownMs/scores -> taken from the
+//     TARGET snapshot (`next`): discrete values have nothing meaningful to
+//     tween, and sourcing them from the newer snapshot keeps the HUD from
+//     lagging a frame behind. (swingCooldownMs added in F5a/F5b — melee state;
+//     the HUD reads it, swing rising-edge detection reads the RAW stream.)
 //   - bullets     -> taken from `next` verbatim, NOT interpolated. Bullets carry
 //     no stable id across snapshots (only slot+pos), so there is no correct way
 //     to match "which bullet is which" between two frames; they are also fast
@@ -127,6 +129,9 @@
       ammo: typeof p.ammo === "number" ? p.ammo : 0,
       reloading: !!p.reloading,
       boost: num(p.boost),
+      // F5a/F5b: melee swing cooldown remaining (ms; 0 when ready / for a mage).
+      // Discrete HUD field — held, never tweened.
+      swingCooldownMs: typeof p.swingCooldownMs === "number" ? p.swingCooldownMs : 0,
       present: true,
       interpolated: !!interpolated,
     };
@@ -224,6 +229,8 @@
           ammo: typeof b.ammo === "number" ? b.ammo : 0,
           reloading: !!b.reloading,
           boost: lerp(a.boost, b.boost, t),
+          // Discrete: from the newer snapshot, like hp/ammo (not tweened).
+          swingCooldownMs: typeof b.swingCooldownMs === "number" ? b.swingCooldownMs : 0,
           present: true,
           interpolated: true,
         };

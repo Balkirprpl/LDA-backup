@@ -722,6 +722,13 @@ OnlineCharSelect.setStatus = function (text, color) {
 var IL = (typeof window !== "undefined" && window.InterpLogic) || null;
 // O7e — pure local-input mapping (key/mouse -> server event payloads).
 var IN = (typeof window !== "undefined" && window.InputLogic) || null;
+// F5b — pure asymmetric-combat decisions (role/HUD/controls, swing edge).
+var CL = (typeof window !== "undefined" && window.CombatLogic) || null;
+
+// F5b — how long a swing slash effect stays on screen before fading out. A
+// swing is instantaneous server-side (one tick); this is a purely cosmetic
+// fade so the slash is readable. FLAGGED to supervisor (visual tuning).
+var SWING_FX_MS = 220;
 
 // --- O7e emit cadences (FLAGGED to supervisor) ----------------------------
 // All sends are fire-and-forget; the server is authoritative, buffers the
@@ -805,6 +812,21 @@ OnlineMatch.init = function (data) {
   this._lastAimSentAt = 0; // clock() of the last player_aim emit
   this._firing = false; // is the fire button currently held?
   this._lastFireAt = 0; // clock() of the last player_fire emit (for held-repeat)
+
+  // F5b — asymmetric combat, keyed on the LOCAL player's CHARACTER. Computed
+  // once here (the character is fixed for the match) so the input loop / HUD
+  // don't recompute every frame. CL may be null in the offline shell / before
+  // the module loads — the glue falls back to the mage kit (the server default).
+  var myChar = this.slotCharacters()[this.ownSlot];
+  this.myCharacter = myChar;
+  this.myRole = CL ? CL.roleOf(myChar) : "mage";
+  this.myControls = CL ? CL.controlsFor(myChar) : { fire: true, reload: true, boost: false };
+
+  // Per-slot last-seen swingCooldownMs, read off the RAW snapshot stream for
+  // rising-edge swing detection (robust to a dropped snapshot — see onSnapshot).
+  this._lastSwingCd = [null, null];
+  // Live swing slash effects: { slot, aim, t0 } — drawn + aged in renderFrame.
+  this._swings = [];
 };
 
 // Monotonic client clock in ms. performance.now() when available (immune to
@@ -957,6 +979,8 @@ OnlineMatch.buildActors = function () {
   });
   this.bulletPool = [];
   this.aimGfx = this.add.graphics().setDepth(12);
+  // F5b — melee swing slash effects, drawn just above the aim overlay.
+  this.swingGfx = this.add.graphics().setDepth(13);
 };
 
 OnlineMatch.buildHud = function () {
@@ -1053,6 +1077,7 @@ OnlineMatch.idleFrame = function () {
         ammo: MATCH_MAX_AMMO,
         reloading: false,
         boost: 1,
+        swingCooldownMs: 0, // F5b: ready (melee) / unused (mage)
         present: true,
         interpolated: false,
       };
@@ -1066,12 +1091,43 @@ OnlineMatch.idleFrame = function () {
 
 OnlineMatch.onSnapshot = function (snap) {
   if (!snap || typeof snap !== "object") return;
+  // F5b — detect swings off the RAW snapshot stream (seen once, in order), NOT
+  // the interpolated render frame: the cooldown only ever decays on its own, so
+  // any rising edge is a fresh swing, and a single dropped snapshot can't hide
+  // it (the jump up is still an increase). Captures the swing's slot/aim at
+  // swing time so the slash commits to the real hit direction.
+  this.detectSwings(snap);
   // Append in arrival order with a client receive timestamp; prune the tail.
   this.snapBuffer.push({ t: this.clock(), snap: snap });
   if (IL) this.snapBuffer = IL.pruneBuffer(this.snapBuffer, this.clock(), BUFFER_KEEP_MS);
   if (this._waiting !== false) {
     this._waiting = false;
     this.setStatus(this.socket ? "In match \u2014 rendering server snapshots." : "", MUTED);
+  }
+};
+
+// F5b — scan one RAW snapshot for per-slot swing rising edges and queue a slash
+// effect for each. Pure decision (is-this-a-swing?) is CombatLogic; this only
+// reads the stream and records the slot/aim to draw. Only an explicit melee
+// character ever swings, so a mage (swingCooldownMs stays 0) never triggers.
+OnlineMatch.detectSwings = function (snap) {
+  if (!CL) return; // no module -> no slash fx (server still authoritative)
+  var players = (snap && snap.players) || [];
+  for (var i = 0; i < players.length; i++) {
+    var p = players[i];
+    if (!p || typeof p.slot !== "number") continue;
+    var slot = p.slot;
+    if (slot < 0 || slot > 1) continue;
+    var cd = typeof p.swingCooldownMs === "number" ? p.swingCooldownMs : 0;
+    var prev = this._lastSwingCd[slot];
+    if (CL.isMelee(p.character) && CL.swingRisingEdge(prev, cd)) {
+      this._swings.push({
+        slot: slot,
+        aim: typeof p.aim === "number" ? p.aim : DEFAULT_AIM[slot] || 0,
+        t0: this.clock(),
+      });
+    }
+    this._lastSwingCd[slot] = cd;
   }
 };
 
@@ -1132,9 +1188,13 @@ OnlineMatch.attachInput = function () {
   // Reload is a keyboard EDGE action. Route every keydown through the pure
   // classifier so the key choice (ENTER, mirroring local main.js) lives in the
   // module; fire once per press.
+  // F5b: reload is a MAGE-only control. A melee player's ENTER is ignored
+  // client-side (the server also rejects it) so we never send dead input.
   kb.on("keydown", function (ev) {
     if (!scene.socket || !IN) return;
-    if (IN.classifyKey(ev.key) === "reload") scene.socket.emit("player_reload");
+    if (IN.classifyKey(ev.key) !== "reload") return;
+    if (scene.myControls && !scene.myControls.reload) return;
+    scene.socket.emit("player_reload");
   });
 
   // Mouse: track the pointer in WORLD coords (same space as the sprites, so the
@@ -1185,7 +1245,12 @@ OnlineMatch.emitInputs = function () {
   var now = this.clock();
 
   // --- movement + boost: send-on-change, plus a heartbeat while intent held ---
-  var payload = IN.movementPayload(this.readKeys());
+  // F5b: boost (SPACE) is a MELEE-only control. For a mage we drop the SPACE key
+  // before mapping so player_input never carries boost:true (the server rejects
+  // a mage's boost anyway — this keeps the sent payload honest).
+  var keys = this.readKeys();
+  if (this.myControls && !this.myControls.boost) keys.space = false;
+  var payload = IN.movementPayload(keys);
   var changed = !IN.payloadsEqual(payload, this._lastInputPayload);
   var active = IN.hasIntent(payload);
   if (changed || (active && now - this._lastInputSentAt >= INPUT_HEARTBEAT_MS)) {
@@ -1248,6 +1313,8 @@ OnlineMatch.renderFrame = function (frame) {
   }
 
   this.renderAim(frame.players || []);
+  // F5b: melee swing slashes (queued in detectSwings off the raw stream).
+  this.drawSwings();
   // F3: bullets face their travel direction. A bullet flies straight along the
   // aim it was fired with; the snapshot carries only {slot,x,y}, so we read the
   // owning slot's current aim (that direction for the star's whole ~400ms life).
@@ -1263,20 +1330,51 @@ OnlineMatch.renderHudPanel = function (slot, p) {
   if (!p) {
     h.hp.setText("\u2014");
     h.ammo.setText("waiting\u2026");
-    h.barFill.scaleX = 0;
+    h.barBg.setVisible(false);
+    h.barFill.setVisible(false).scaleX = 0;
     return;
   }
   var hp = Math.max(0, Math.min(MATCH_MAX_HP, p.hp));
   h.hp.setText(repeatChar("\u2665", hp) + repeatChar("\u2661", MATCH_MAX_HP - hp));
-  if (p.reloading) {
+
+  // F5b — the panel adapts to THIS slot's CHARACTER (not its slot): a mage shows
+  // ammo + a reload indicator and no boost bar; a melee shows a swing-cooldown
+  // readout + the boost bar and no ammo. CL may be null (offline shell / module
+  // not loaded) -> fall back to the mage layout (the server default).
+  var hud = CL ? CL.hudFor(p.character) : { ammo: true, reload: true, boostBar: false, swingCooldown: false };
+  var isYou = slot === this.ownSlot;
+
+  if (hud.swingCooldown) {
+    // MELEE: swing readiness from swingCooldownMs (ready at 0, else recharging).
+    var cd = typeof p.swingCooldownMs === "number" ? p.swingCooldownMs : 0;
+    if (cd > 0) {
+      h.ammo.setText("SWING " + (cd / 1000).toFixed(1) + "s").setColor(MUTED);
+    } else {
+      h.ammo.setText("SWING READY").setColor(GOLD);
+    }
+  } else if (p.reloading) {
+    // MAGE reloading.
     h.ammo.setText("RELOADING\u2026").setColor(GOLD);
   } else {
-    h.ammo.setText("AMMO " + Math.max(0, p.ammo) + "/" + MATCH_MAX_AMMO).setColor(INK);
+    // MAGE ammo + (for the LOCAL player) a reload affordance when below a clip,
+    // closing the "no reload indicator" gap — reload is ENTER (input-logic.js).
+    var txt = "AMMO " + Math.max(0, p.ammo) + "/" + MATCH_MAX_AMMO;
+    if (isYou && hud.reload && p.ammo < MATCH_MAX_AMMO) txt += "  [ENTER]";
+    h.ammo.setText(txt).setColor(INK);
   }
-  // Boost bar: width scales with the 0..1 charge; gold+full when ready to dash.
-  var frac = Math.max(0, Math.min(1, p.boost));
-  h.barFill.scaleX = frac;
-  h.barFill.setFillStyle(frac >= 1 ? 0xe8c268 : 0x4caf50, 1);
+
+  // Boost bar: MELEE only. Width scales with the 0..1 charge; gold+full when
+  // ready to dash. For a mage the bar is hidden entirely (it never boosts).
+  if (hud.boostBar) {
+    var frac = Math.max(0, Math.min(1, p.boost));
+    h.barBg.setVisible(true);
+    h.barFill.setVisible(true);
+    h.barFill.scaleX = frac;
+    h.barFill.setFillStyle(frac >= 1 ? 0xe8c268 : 0x4caf50, 1);
+  } else {
+    h.barBg.setVisible(false);
+    h.barFill.setVisible(false);
+  }
 };
 
 OnlineMatch.renderAim = function (players) {
@@ -1298,6 +1396,44 @@ OnlineMatch.renderAim = function (players) {
     g.fillStyle(color, 1);
     g.fillCircle(ex, ey - 18, 3);
   });
+};
+
+// F5b — draw the live melee swing slashes and age them out. Each queued swing
+// (detectSwings) is a frontal ARC toward the swing-time aim, out to SWING_RANGE,
+// fading over SWING_FX_MS. It's ANCHORED to the swinger's CURRENT rendered
+// sprite position (so the slash stays attached to the attacker) but keeps the
+// aim captured at swing time (so it commits to the real hit direction). Drawn
+// for BOTH slots — your own and the opponent's. FLAGGED (visual choice).
+OnlineMatch.drawSwings = function () {
+  var g = this.swingGfx;
+  if (!g) return;
+  g.clear();
+  if (!this._swings || this._swings.length === 0) return;
+  var now = this.clock();
+  var half = CL ? CL.SWING_HALF_ANGLE : Math.PI / 3;
+  var r = CL ? CL.SWING_RANGE : 70;
+  var kept = [];
+  for (var i = 0; i < this._swings.length; i++) {
+    var sw = this._swings[i];
+    var age = now - sw.t0;
+    if (age >= SWING_FX_MS) continue; // expired -> drop
+    kept.push(sw);
+    var spr = this.pSprites[sw.slot];
+    if (!spr || !spr.visible) continue;
+    var x = spr.x;
+    var y = spr.y - 18; // torso height, matching the aim line
+    var frac = 1 - age / SWING_FX_MS; // 1 at birth -> 0 at expiry
+    var color = sw.slot === 0 ? 0xe8c268 : 0xe74c3c;
+    // Filled sector + a bright leading arc edge for the slash read.
+    g.fillStyle(color, 0.35 * frac);
+    g.slice(x, y, r, sw.aim - half, sw.aim + half, false);
+    g.fillPath();
+    g.lineStyle(2, color, 0.9 * frac);
+    g.beginPath();
+    g.arc(x, y, r, sw.aim - half, sw.aim + half, false);
+    g.strokePath();
+  }
+  this._swings = kept;
 };
 
 OnlineMatch.renderBullets = function (bullets, playersBySlot) {
