@@ -6,10 +6,13 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <!--
-      O7a — online lobby entry (STUB).
-      Boots the online Phaser app (separate from the frozen local game) with a
-      single placeholder lobby scene. It opens NO socket connection yet: O7b
-      adds ./socket.io/socket.io.js and the create/join-room wiring here.
+      O7b — online lobby.
+      Boots the online Phaser app (separate from the frozen local game). It
+      connects via socket.io (bundle auto-served by the server at
+      /socket.io/socket.io.js), offers Create/Join room, handles room_ready /
+      room_error, and honours a ?room=CODE deep-link. The non-visual logic
+      (?room= parser, error-reason -> message map) lives in lobby-logic.js so
+      it can be unit-tested without a browser.
     -->
     <style>
         html, body { height: 100%; margin: 0; background: #0d0a14; }
@@ -20,6 +23,11 @@
 <body>
     <div id="main"></div>
     <script src="//cdn.jsdelivr.net/npm/phaser@3.19.0/dist/phaser.min.js"></script>
+    <!-- socket.io client bundle, auto-served by the server (same origin). -->
+    <script src="/socket.io/socket.io.js"></script>
+    <!-- Pure lobby logic (classic script -> window.LobbyLogic), loaded before
+         the deferred module below so it's ready when online.js runs. -->
+    <script src="lobby-logic.js"></script>
     <script type="module" src="online.js"></script>
 </body>
 
