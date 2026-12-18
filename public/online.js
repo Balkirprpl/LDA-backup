@@ -24,6 +24,10 @@
 console.log("online.js loaded! (O7b lobby — connect + create/join + ?room=)");
 
 var L = (typeof window !== "undefined" && window.LobbyLogic) || null;
+// F1/F6 — pure leave/disconnect/rematch routing decisions (netflow-logic.js).
+var NF = (typeof window !== "undefined" && window.NetFlowLogic) || null;
+var MENU_URL = (NF && NF.MENU_URL) || "index.html";
+var NOTICE_KEY = (NF && NF.NOTICE_KEY) || "lda_notice";
 
 // Palette shared with the chooser (index.html) and the O7a stub.
 var INK = "#f4ead6";
@@ -129,8 +133,11 @@ OnlineLobby.create = function () {
   this.copyBtn.setVisible(false);
 
   // ---- back to the chooser ----------------------------------------------
+  // F1: Back frees any room we're sitting in (e.g. a created room still waiting
+  // for a guest) server-side via leave_room before navigating — the disconnect
+  // on navigation is only the backstop.
   this.backBtn = makeButton(this, 90, H - 36, "\u2190 Back", "#333040", "#4a4658", function () {
-    window.location.href = "index.html";
+    doLeaveToMenu(scene.socket);
   });
   this.backBtn.setScale(0.85);
 
@@ -403,6 +410,40 @@ function setButtonEnabled(btn, on) {
   btn.setAlpha(on ? 1 : 0.5);
 }
 
+// --- F1/F6 shared leave/route helpers -------------------------------------
+// One place for "survivor-notify + room-teardown + route-to-menu". The pure
+// WHERE/what-notice decisions are in NetFlowLogic; these are the DOM/socket glue.
+
+// Route the local player back to the main chooser, leaving behind a one-shot
+// notice the menu page (index.html via arena.js) shows once — so a player
+// bounced out by a partner leaving/disconnecting learns why.
+function routeToMenu(notice) {
+  if (notice) {
+    try {
+      if (typeof sessionStorage !== "undefined") sessionStorage.setItem(NOTICE_KEY, notice);
+    } catch (e) {
+      /* storage disabled (private mode / sandbox) — navigate without the notice */
+    }
+  }
+  if (typeof window !== "undefined") window.location.href = MENU_URL;
+}
+
+// The local player chose Leave/Back from a pre-match (or post-match) screen:
+// tell the server so the partner is notified + the slot freed immediately
+// (leave_room), then go to the menu. The server's disconnect handler is the
+// backstop if the emit doesn't flush before navigation, so this is best-effort.
+function doLeaveToMenu(socket) {
+  var act = NF ? NF.leaveAction() : { emit: "leave_room", notice: null };
+  if (socket && act.emit) {
+    try {
+      socket.emit(act.emit);
+    } catch (e) {
+      /* ignore — disconnect-on-navigation is the backstop */
+    }
+  }
+  routeToMenu(act.notice || null);
+}
+
 // -------------------------------------------------------------------------
 // O7c — Character select + match settings.
 //
@@ -530,6 +571,16 @@ OnlineCharSelect.create = function () {
     })
     .setOrigin(0.5);
 
+  // ---- leave / back (F1) -------------------------------------------------
+  // THE stuck-bug fix: char-select had no way out, so a player whose partner is
+  // absent (never joined readiness, or left) was stuck forever. Leave frees the
+  // room/slot server-side (leave_room) + notifies the partner, then returns to
+  // the main chooser.
+  this.backBtn = makeButton(this, 70, H - 24, "\u2190 Leave", "#333040", "#4a4658", function () {
+    doLeaveToMenu(scene.socket);
+  });
+  this.backBtn.setScale(0.8);
+
   // ---- live socket wiring ----------------------------------------------
   this.wireSocket();
 
@@ -632,8 +683,14 @@ OnlineCharSelect.wireSocket = function () {
       : "Something went wrong.";
     scene.setStatus(msg, BAD);
   };
-  var onPlayerLeft = function () {
-    scene.setStatus("The other player left the room.", BAD);
+  // F1/F6: a partner who leaves/disconnects in the PRE-MATCH lobby leaves nothing
+  // to stay for (you can't pick/ready/play alone), so route the survivor straight
+  // to the menu with a notice instead of leaving them on a dead-end status line.
+  var onPlayerLeft = function (data) {
+    var reason = (data && data.reason) || "left";
+    var act = NF ? NF.survivorAction(reason) : { notice: "Your opponent left the room." };
+    scene.setStatus(act.notice || "", BAD);
+    routeToMenu(act.notice || null);
   };
   s.on("character_selected", onCharSelected);
   s.on("settings_updated", onSettings);
@@ -890,8 +947,14 @@ OnlineMatch.create = function () {
     var onOver = function (data) {
       scene.onMatchOver(data);
     };
-    var onLeft = function () {
-      scene.setStatus("The other player left the match.", BAD);
+    // F6(2): a partner leaving/disconnecting mid-match ends the match for the
+    // survivor (the server stops the sim loop), so route them to the menu with a
+    // notice rather than freezing on the last snapshot behind a status line.
+    var onLeft = function (data) {
+      var reason = (data && data.reason) || "disconnect";
+      var act = NF ? NF.survivorAction(reason) : { notice: "Your opponent left the match." };
+      scene.setStatus(act.notice || "", BAD);
+      routeToMenu(act.notice || null);
     };
     this.socket.on("snapshot", onSnap);
     this.socket.on("match_over", onOver);
@@ -1505,6 +1568,9 @@ OnlineGameOver.init = function (data) {
   this.settings = data && data.settings;
   this.socket = data && data.socket;
   this.ownSlot = data && typeof data.ownSlot === "number" ? data.ownSlot : 0;
+  // F6: have WE accepted a rematch and are now waiting on the other player? Until
+  // the server confirms BOTH accepted (rematch_ready) we stay on this screen.
+  this.waiting = false;
   // The render-ready, own-slot-framed result model (win/lose/tie + score lines).
   this.model = GO
     ? GO.resultModel(this.matchOver, this.ownSlot)
@@ -1561,8 +1627,11 @@ OnlineGameOver.create = function () {
   this.rematchBtn = makeButton(this, W / 2, 470, "Rematch", OK, "#6ec071", function () {
     scene.doRematch();
   });
+  // Back-to-menu is also a leave: F6(1) — a player who declines the rematch must
+  // not strand the other. leave_room notifies the partner (who, if they were
+  // waiting on the rematch, is routed to the menu too), then we navigate.
   this.backBtn = makeButton(this, W / 2, 535, "Back to menu", "#333040", "#4a4658", function () {
-    window.location.href = "index.html";
+    doLeaveToMenu(scene.socket);
   });
 
   // ---- status line ------------------------------------------------------
@@ -1570,14 +1639,45 @@ OnlineGameOver.create = function () {
     .text(W / 2, H - 28, "", { fontFamily: FONT, fontSize: "14px", color: MUTED, align: "center", wordWrap: { width: W - 140 } })
     .setOrigin(0.5);
 
-  // If the opponent bails before we rematch, say so and disable the rematch.
   if (this.socket) {
-    var onLeft = function () {
-      scene.setStatus("The other player left. Rematch is unavailable \u2014 back to menu.", BAD);
-      setButtonEnabled(scene.rematchBtn, false);
+    // F6(1): the rematch handshake. We asked (waiting) -> advance only when the
+    // server confirms BOTH accepted (rematch_ready). Until then we hold here.
+    var onReady = function () {
+      scene.enterRematch();
     };
+    // F6(1)/(2): the partner left/disconnected. If we were waiting on the
+    // rematch, or it was a hard disconnect, route to the menu (don't strand us);
+    // otherwise keep the score readable but disable the now-impossible rematch.
+    var onLeft = function (data) {
+      var reason = (data && data.reason) || "disconnect";
+      var act = NF
+        ? NF.gameoverPartnerLeftAction(reason, scene.waiting)
+        : { route: "menu", notice: "Your opponent left." };
+      if (act.route === "menu") {
+        scene.setStatus(act.notice || "", BAD);
+        routeToMenu(act.notice || null);
+        return;
+      }
+      if (act.disableRematch) setButtonEnabled(scene.rematchBtn, false);
+      scene.setStatus(act.status || "Your opponent left \u2014 rematch unavailable.", BAD);
+    };
+    // Make the handshake legible: when the OTHER player has accepted but we
+    // haven't yet, nudge us to accept too. (Purely informational — the gate is
+    // the server's; old clients simply ignore rematch_state.)
+    var onRematchState = function (data) {
+      var acc = data && data.accepted;
+      if (!Array.isArray(acc) || scene.waiting) return;
+      var other = scene.ownSlot === 0 ? 1 : 0;
+      if (acc[other] && !acc[scene.ownSlot]) {
+        scene.setStatus("Your opponent wants a rematch \u2014 press Rematch to accept.", OK);
+      }
+    };
+    this.socket.on("rematch_ready", onReady);
+    this.socket.on("rematch_state", onRematchState);
     this.socket.on("player_left", onLeft);
     this.events.once("shutdown", function () {
+      scene.socket.off("rematch_ready", onReady);
+      scene.socket.off("rematch_state", onRematchState);
       scene.socket.off("player_left", onLeft);
     });
   } else {
@@ -1588,28 +1688,45 @@ OnlineGameOver.create = function () {
   console.log("O7f gameover:", m.outcome, "room", this.roomCode, "ownSlot", this.ownSlot, "scores", m.scores);
 };
 
-// Rematch: re-arm readiness within the SAME room, reusing the live socket + room
-// code + ownSlot (NO reconnect, NO new room). GameOverLogic.rematchTarget encodes
-// the rule and refuses if the context can't support a no-reconnect rematch.
+// Rematch (F6 both-accept): clicking Rematch RECORDS our acceptance with the
+// server and WAITS — it does NOT advance to char-select. The scene advances only
+// when the server confirms the OTHER player also accepted (rematch_ready ->
+// enterRematch). This is the fix for the O7f strand where one Rematch + one
+// Back-to-menu left the accepter alone in char-select.
 OnlineGameOver.doRematch = function () {
+  if (this.waiting) return; // already accepted — one emit, then wait
+  // Still validate we CAN rematch without a reconnect (reuses the O7f rule).
   var target = GO
     ? GO.rematchTarget({ socket: this.socket, code: this.roomCode, ownSlot: this.ownSlot })
     : null;
-  if (!target) {
+  if (!target || !this.socket) {
     this.setStatus("Can't rematch \u2014 connection lost. Back to menu to start over.", BAD);
     setButtonEnabled(this.rematchBtn, false);
     return;
   }
-  // Ask the server to re-arm the FINISHED room back to the lobby so the SAME
-  // room can run a second match (O6d). Dedicated `rematch` event — not a silent
-  // player_ready side-effect — so the reset is explicit; EITHER player's rematch
-  // is enough, and the server ignores it in a non-finished room.
-  if (this.socket) this.socket.emit("rematch");
-  // Return BOTH would-be players to char-select (O7c), carrying the SAME socket,
-  // code and slot. Readiness is naturally re-armed: char-select starts not-ready,
-  // so each player must re-pick + re-confirm, and the server's existing
-  // player_ready/both_ready drive the second match.
-  this.setStatus("Re-arming for a rematch\u2026", OK);
+  this.waiting = true;
+  var act = NF ? NF.rematchClickAction() : { emit: "rematch", status: "Waiting for your opponent\u2026" };
+  if (act.emit) this.socket.emit(act.emit);
+  // Lock the button into a waiting state; the OTHER player still has to accept.
+  setButtonEnabled(this.rematchBtn, false);
+  if (this.rematchBtn) this.rematchBtn.setText("Waiting\u2026");
+  this.setStatus(act.status || "Rematch requested \u2014 waiting for your opponent\u2026", OK);
+};
+
+// enterRematch: the server confirmed BOTH players accepted (rematch_ready). NOW
+// advance to char-select (O7c), reusing the SAME socket + room code + ownSlot —
+// no reconnect, no new room. The room is already re-armed to the lobby server
+// side, so each player re-picks + re-confirms to drive match #2 via both_ready.
+OnlineGameOver.enterRematch = function () {
+  var target = GO
+    ? GO.rematchTarget({ socket: this.socket, code: this.roomCode, ownSlot: this.ownSlot })
+    : null;
+  if (!target) {
+    // Context lost between accept and confirm — bounce to the menu rather than
+    // start a scene with no socket.
+    routeToMenu("Couldn't start the rematch \u2014 returning to the menu.");
+    return;
+  }
   this.scene.start(target.scene, {
     code: target.code,
     socket: target.socket,

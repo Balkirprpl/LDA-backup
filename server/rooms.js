@@ -8,6 +8,8 @@
 // Map<code, Room> here is the source of truth for membership/status.
 
 const sim = require("./sim");
+// F6 — pure both-accept rematch gate (headless-testable, no socket/Room coupling).
+const rematchGate = require("./rematch");
 
 const MAX_PLAYERS = 2;
 const CODE_LEN = 5;
@@ -43,6 +45,10 @@ class Room {
     // local game's defaults.
     this.settings = { ...DEFAULT_SETTINGS };
     this.status = "lobby"; // "lobby" | "in_progress" | "finished"
+    // F6 rematch both-accept gate: slot -> true once that player has asked for a
+    // rematch of the FINISHED match. Re-armed (cleared) on every rematch and on
+    // each new match, so a stale accept can never auto-fire a later round.
+    this.rematchAccepts = {};
   }
 
   get count() {
@@ -105,6 +111,7 @@ class Room {
     }
     this.combat = null; // re-seeded (scores -> 0) by sim.startMatch
     this.state = null;
+    this.rematchAccepts = {}; // F6: a fresh round must be re-accepted by both
   }
 
   // Both slots filled, each has picked a character and confirmed ready.
@@ -284,33 +291,68 @@ function registerRoomHandlers(io, socket, manager) {
   // for the O7f gap where a finished room never returned to the lobby, so a
   // re-fired both_ready was ignored and no 2nd match could start (O6d).
   //
-  // COORDINATION MODEL (either-resets, both-re-ready): EITHER player's rematch
-  // is enough to re-arm the room back to "lobby"; the OTHER player's rematch
-  // then arrives while the room is already "lobby" and is a harmless no-op (the
-  // guard below). From there the EXISTING select_character/player_ready ->
-  // both_ready path re-fires sim.startMatch for match #2 — so BOTH players must
-  // still re-pick + re-confirm before it actually starts (that re-ready gate is
-  // the "both agree" coordination). A player who clicks Back instead of
-  // rematching simply disconnects: the existing disconnect handler emits
-  // player_left to the survivor, so the other side is told, never left hanging.
+  // COORDINATION MODEL (F6: BOTH-accept, then both-re-ready). CHANGED from O6d's
+  // either-resets model, which stranded the other player when one clicked
+  // Rematch and the other clicked Back-to-menu (the accepter landed alone in
+  // char-select). Now ONE player's rematch only RECORDS their acceptance and
+  // broadcasts the tally (rematch_state) so the UI can say "waiting for the
+  // other player"; the room re-arms to "lobby" + emits rematch_ready ONLY once
+  // BOTH present slots have accepted (rematchGate.allAccepted). From there the
+  // EXISTING select_character/player_ready -> both_ready path re-fires
+  // sim.startMatch for match #2. A player who backs out instead of accepting
+  // leaves (leave_room / disconnect) -> player_left tells the waiting survivor,
+  // whose client routes them to the menu, never left hanging.
   //
-  // GUARDED on status: we ONLY re-arm a "finished" room. A rematch in an
-  // "in_progress" room (stray / mid-match) or an already-"lobby" room (the 2nd
-  // player, or a room that never started) is ignored safely — no double reset,
-  // and critically no second sim loop (sim.startMatch stays gated on "lobby" +
-  // no existing loop, so a double-start is impossible either way).
+  // GUARDED on status: we ONLY coordinate a "finished" room. A rematch in an
+  // "in_progress" room (stray / mid-match) or an already-"lobby" room (after the
+  // gate already fired, or a room that never started) is ignored safely — no
+  // reset, and critically no second sim loop (sim.startMatch stays gated on
+  // "lobby" + no existing loop, so a double-start is impossible either way).
   socket.on("rematch", () => {
     const room = manager.findBySocket(socket.id);
     if (!room) {
       socket.emit("room_error", { reason: "not_in_room" });
       return;
     }
-    if (room.status !== "finished") return; // only a finished room re-arms
+    if (room.status !== "finished") return; // only a finished room coordinates
+    const slot = room.slotOf(socket.id);
+    room.rematchAccepts = rematchGate.recordAccept(room.rematchAccepts, slot);
+    const slots = room.sockets.map((_, i) => i);
+    // Broadcast the current accept tally so each side can reflect "you asked for
+    // a rematch — waiting for the other player". NEW event; old clients ignore it.
+    io.to(room.code).emit("rematch_state", {
+      code: room.code,
+      accepted: rematchGate.acceptedFlags(room.rematchAccepts, slots),
+    });
+    if (!rematchGate.allAccepted(room.rematchAccepts, slots)) return; // wait for both
+    // Both agreed: re-arm the finished room back to the lobby (clears picks +
+    // readiness + accepts, drops finished combat/scores) and tell BOTH sides to
+    // advance to char-select for match #2 — same room, no reconnect/re-create.
     room.rearmForRematch();
+    io.to(room.code).emit("rematch_ready", { code: room.code });
     // Refresh both char-select panels to the cleared pre-match state. Reuses
-    // O3's existing character_selected event — no new client contract — so a
-    // player already back in char-select sees the reset picks immediately.
+    // O3's existing character_selected event so a client already in char-select
+    // (the rematch_ready target) sees the reset picks immediately.
     io.to(room.code).emit("character_selected", { code: room.code, players: room.playerList() });
+  });
+
+  // leave_room: an EXPLICIT pre-match / post-match leave (F1). The player chose
+  // Leave/Back, so free their slot immediately and notify the partner rather
+  // than waiting for socket-close detection. Reuses the SAME teardown path as
+  // disconnect (leaveAll -> GC + stopMatch + player_left) so there is exactly
+  // one room-lifecycle surface. The disconnect handler remains the backstop if
+  // this emit never flushes (the client navigates away right after). An `ack`
+  // (left_room) lets a client that stays connected proceed deterministically.
+  socket.on("leave_room", () => {
+    const affected = manager.leaveAll(socket.id);
+    for (const room of affected) {
+      sim.stopMatch(room);
+      socket.leave(room.code); // drop the socket.io room membership too
+      if (room.count > 0) {
+        io.to(room.code).emit("player_left", { code: room.code, players: room.count, reason: "left" });
+      }
+    }
+    socket.emit("left_room");
   });
 
   // set_settings {targetScore?, timeLimitMs?}: HOST-only. Validates against the
@@ -394,7 +436,7 @@ function registerRoomHandlers(io, socket, manager) {
     for (const room of affected) {
       sim.stopMatch(room);
       if (room.count > 0) {
-        io.to(room.code).emit("player_left", { code: room.code, players: room.count });
+        io.to(room.code).emit("player_left", { code: room.code, players: room.count, reason: "disconnect" });
       }
     }
   });
