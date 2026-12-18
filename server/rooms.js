@@ -17,6 +17,10 @@ const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 // Character roster (O3, D-a): exactly 2 selectable characters mapped to the
 // existing local sprite sheets. DUPLICATES ALLOWED — both players may pick the
 // same id; there is deliberately no exclusivity check.
+//
+// F5a asymmetric combat keys abilities off these ids (see server/sim.js roleOf):
+//   player1 (player1big) => MAGE  (ranged fireball + reload + ammo; no boost)
+//   player2 (player2big) => MELEE (aimed swing; no ammo/reload; boost enabled)
 const ROSTER = {
   player1: { id: "player1", sprite: "player1big" },
   player2: { id: "player2", sprite: "player2big" },

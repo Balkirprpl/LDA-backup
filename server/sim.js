@@ -120,6 +120,24 @@
 //     33px/tick boost cannot tunnel a wall. At base speed the per-tick move is one
 //     sub-step, so base movement is byte-identical to the O4/O5 behaviour.
 
+// F5a REPLACES the symmetric O6 combat model with ASYMMETRIC combat keyed off
+// each player's SELECTED CHARACTER (NOT the slot — duplicates are legal, so two
+// mages or two melee are valid matches). Every ability gate reads p.character:
+//   - 'player1' / 'player1big' => MAGE  : the existing O6 ranged model (fireball
+//     fire + manual ENTER reload + ammo clip). NO boost (boost intent rejected).
+//   - 'player2' / 'player2big' => MELEE : NO ammo / NO reload / NO fireball. Fire
+//     performs an AIMED SWING — a short-range frontal ARC toward player_aim that
+//     deals 2 hearts, on a ~1000ms (~30-tick) cooldown. Boost ENABLED.
+//   - unknown/null character defaults to MAGE.
+// hp stays 3 (mage fireball = 1 heart, melee swing = 2 hearts). The server owns,
+// authoritatively: swing hit-detection (opponent center in range AND inside the
+// aim arc), the per-character cooldown, and the cross-ability gates (the wrong
+// ability for a character is silently rejected). CHOSEN values (swing range /
+// arc half-angle) are FLAGGED at their definitions below. The snapshot is
+// ADDITIVE: all O6/O6b fields are kept slot-indexed on every slot (so O7d interp
+// and the O7c client never break) and a new `swingCooldownMs` is added — see
+// snapshot() and porc/agent-files/dev/f5a-design-flags.md.
+
 const { BLOCKERS, BULLET_BLOCKERS, PLAYER_HALF } = require("./geometry");
 
 const TICK_HZ = 30;
@@ -163,6 +181,30 @@ const BOOST_DURATION_MS = (6 * 1000) / BOOST_FPS; // = 100 ms of burst per charg
 // can never skip a blocker between hops; and >= the max BASE per-tick move
 // (160*DT ≈ 5.33px) so base movement is a SINGLE hop == the original O4/O5 step.
 const PLAYER_SUBSTEP_PX = 8;
+
+// --- Asymmetric combat: character -> role (F5a) -------------------------------
+// Abilities key off the SELECTED CHARACTER, never the slot. Both the roster id
+// ('player1'/'player2') and the sprite name ('player1big'/'player2big') are
+// accepted so the mapping is robust to whichever form the client/room stored.
+const MELEE_CHARACTERS = new Set(["player2", "player2big"]);
+const MAGE_CHARACTERS = new Set(["player1", "player1big"]);
+// player1/player1big => mage; anything else (including null/unknown) => mage by
+// default, so only an explicit melee character ever gets the melee kit.
+function roleOf(character) {
+  return MELEE_CHARACTERS.has(character) ? "melee" : "mage";
+}
+function isMelee(character) {
+  return roleOf(character) === "melee";
+}
+
+// --- Melee swing constants (F5a). CHOSEN here and FLAGGED to supervisor -------
+// (no local source — the local game has no melee character). See f5a-design-flags.md.
+const SWING_RANGE = 70; // px, CENTER-to-center reach of the arc (FLAG). With
+// PLAYER_HALF 11x18 the effective body-edge reach is ~52-59px — a short lunge.
+const SWING_HALF_ANGLE = Math.PI / 3; // 60° half => a 120° FRONTAL arc (FLAG).
+const SWING_COOLDOWN_MS = 1000; // ~30 ticks @30Hz (brief's ~1000ms); applies on
+// EVERY swing, hit OR miss (swinging the weapon is the action, not the hit).
+const SWING_DAMAGE = 2; // hearts per connecting swing (hp is 3 -> two swings kill).
 
 // Default facing per slot so a player who never moves their mouse still has a
 // sane aim: slot 0 spawns on the left looking right (0 rad), slot 1 on the right
@@ -282,8 +324,9 @@ function step(room) {
     const p = room.players[id];
     if (!p || !p.sim) continue;
     const input = p.input || ZERO_INPUT;
-    // Boost (O6b): decide (and age the budget) before picking the tick's speed.
-    const boosting = applyBoostBudget(p, input);
+    // Boost (O6b) is now MELEE-ONLY (F5a): a mage's boost intent is rejected
+    // server-side — it never moves at boost speed and its budget stays empty.
+    const boosting = isMelee(p.character) ? applyBoostBudget(p, input) : false;
     const { vx, vy } = boosting
       ? velocityFor(input, BOOST_SPEED, BOOST_DIAG)
       : velocityFor(input);
@@ -352,6 +395,44 @@ function fireBullet(room, slot, p) {
   return true;
 }
 
+// Smallest absolute angular difference between two radian angles, in [0, π].
+function angDiff(a, b) {
+  let d = a - b;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return Math.abs(d);
+}
+
+// Perform a MELEE player's aimed swing this tick (F5a): a short-range FRONTAL
+// ARC toward p.aim. Any OTHER living player whose CENTER is within SWING_RANGE
+// AND within SWING_HALF_ANGLE of the aim takes SWING_DAMAGE hearts. The cooldown
+// is set on EVERY swing (hit or miss); a swing requested while still on cooldown
+// is silently rejected (returns false). Each opponent dropped to 0 hp pushes the
+// swinger's slot into `kills` (same scoring path as a fatal bullet). Authoritative:
+// range, arc and cooldown are all decided here, never by the client.
+function performSwing(room, slot, p, kills) {
+  if (p.hp <= 0) return false; // dead bodies don't swing (shouldn't happen)
+  if ((p.swingCooldownMs || 0) > 0) return false; // on cooldown -> rejected
+  p.swingCooldownMs = SWING_COOLDOWN_MS;
+  const aim = typeof p.aim === "number" ? p.aim : DEFAULT_AIM[slot] || 0;
+  for (let s = 0; s < room.sockets.length; s++) {
+    if (s === slot) continue; // never hit yourself
+    const victim = room.players[room.sockets[s]];
+    if (!victim || victim.hp <= 0) continue;
+    const dx = victim.sim.x - p.sim.x;
+    const dy = victim.sim.y - p.sim.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist > SWING_RANGE) continue; // out of reach
+    // Arc gate (skipped only when essentially overlapping, where the angle is
+    // undefined): the opponent must be inside the frontal cone around the aim.
+    if (dist > 1e-6 && angDiff(aim, Math.atan2(dy, dx)) > SWING_HALF_ANGLE) continue;
+    victim.hp -= SWING_DAMAGE;
+    if (victim.hp < 0) victim.hp = 0;
+    if (victim.hp <= 0 && kills) kills.push(slot);
+  }
+  return true;
+}
+
 // Reset both players to their spawns and refill hp+ammo, and clear every
 // in-flight bullet. Used at the start of each round (after a point is scored).
 function respawnRound(room) {
@@ -365,6 +446,8 @@ function respawnRound(room) {
     p.reloadRemainingMs = 0;
     p.pendingFire = false;
     p.pendingReload = false;
+    // Melee swing is off cooldown at the start of each round (F5a).
+    p.swingCooldownMs = 0;
     // Local resets boosttime = 0 on every respawn: start each round with an
     // EMPTY boost budget (must recharge ~1.68s before the first dash).
     p.boostCharge = 0;
@@ -397,33 +480,56 @@ function winnerSlot(scores) {
 // check lives in the loop so it runs even on ticks with no combat.)
 function combatStep(room) {
   const c = room.combat;
+  // Shooter slots whose attack (bullet OR swing) dropped an opponent to 0 hp.
+  const kills = [];
 
-  // 1) Per-player: advance reload, then process this tick's reload/fire edges.
+  // 1) Per-player: age the per-character action timer, then process this tick's
+  //    reload/fire edges DISPATCHED BY CHARACTER (F5a). Mage = ranged fireball +
+  //    manual reload + ammo clip; melee = aimed swing (no ammo / no reload / no
+  //    fireball). A cross-ability intent (mage boost — handled in step() —, or a
+  //    melee reload) is silently rejected.
   room.sockets.forEach((id, slot) => {
     const p = room.players[id];
     if (!p) return;
-    if (p.reloadRemainingMs > 0) {
-      p.reloadRemainingMs -= TICK_MS;
-      if (p.reloadRemainingMs <= 0) {
-        p.reloadRemainingMs = 0;
-        p.ammo = MAX_AMMO;
+    const melee = isMelee(p.character);
+
+    if (melee) {
+      // Age the swing cooldown (melee has no ammo/reload).
+      if ((p.swingCooldownMs || 0) > 0) {
+        p.swingCooldownMs -= TICK_MS;
+        if (p.swingCooldownMs < 0) p.swingCooldownMs = 0;
+      }
+    } else {
+      // Age the mage reload; refill the clip when it completes.
+      if (p.reloadRemainingMs > 0) {
+        p.reloadRemainingMs -= TICK_MS;
+        if (p.reloadRemainingMs <= 0) {
+          p.reloadRemainingMs = 0;
+          p.ammo = MAX_AMMO;
+        }
       }
     }
+
+    // Reload intent: MAGE only. A melee's reload is silently rejected (no-op).
     if (p.pendingReload) {
       p.pendingReload = false;
-      // Mirror local: only reload when below a full clip and not already doing so.
-      if (p.ammo < MAX_AMMO && p.reloadRemainingMs <= 0) {
+      if (!melee && p.ammo < MAX_AMMO && p.reloadRemainingMs <= 0) {
+        // Mirror local: only reload below a full clip and not already doing so.
         p.reloadRemainingMs = RELOAD_MS;
       }
     }
+
+    // Fire intent: dispatched by character. Mage -> fireball (ammo+reload gated);
+    // melee -> aimed swing (cooldown gated). Edge consumed: one action per tick.
     if (p.pendingFire) {
-      p.pendingFire = false; // edge consumed: at most one shot per tick
-      fireBullet(room, slot, p);
+      p.pendingFire = false;
+      if (melee) performSwing(room, slot, p, kills);
+      else fireBullet(room, slot, p);
     }
   });
 
-  // 2) Advance bullets with sub-stepped collision; collect kills.
-  const kills = []; // shooter slots whose shot dropped an opponent to 0 hp
+  // 2) Advance bullets with sub-stepped collision; collect kills (added to the
+  //    same `kills` as any swing kills above, so scoring handles both uniformly).
   const survivors = [];
   for (const b of c.bullets) {
     const dx = b.vx * DT;
@@ -500,11 +606,18 @@ function snapshot(room, tick) {
         y: round2(p.sim.y),
         aim: typeof p.aim === "number" ? round2(p.aim) : 0,
         hp: p.hp,
+        // ammo + reloading are MAGE state (meaningful only for a mage); kept on
+        // every slot (additive) so the O7c client / O7d interp never break.
         ammo: p.ammo,
         reloading: p.reloadRemainingMs > 0,
         // Boost charge as a 0..1 fraction for the HUD (additive, slot-indexed,
-        // no socket id). 1 = full/ready to dash, 0 = just spent/recharging.
+        // no socket id). 1 = full/ready to dash, 0 = just spent/recharging. Now
+        // MELEE state (a mage never boosts, so its value stays 0).
         boost: round2((typeof p.boostCharge === "number" ? p.boostCharge : 0) / BOOST_MAX_MS),
+        // F5a: MELEE swing cooldown REMAINING in ms (0 = ready; also 0 for a
+        // mage). Additive field. A swing is detectable client-side as the rising
+        // edge of this value (jumps to ~1000, then decays over ~30 frames).
+        swingCooldownMs: Math.round(typeof p.swingCooldownMs === "number" ? p.swingCooldownMs : 0),
       };
     }),
     bullets: c ? c.bullets.map((b) => ({ slot: b.ownerSlot, x: round2(b.x), y: round2(b.y) })) : [],
@@ -594,6 +707,8 @@ function startMatch(io, room) {
     p.reloadRemainingMs = 0;
     p.pendingFire = false;
     p.pendingReload = false;
+    // Melee swing starts ready (F5a); harmless/unused for a mage.
+    p.swingCooldownMs = 0;
     // Boost budget (O6b): local `boosttime` starts at 0 -> empty at match start.
     p.boostCharge = 0;
     p.boostActiveMs = 0;
@@ -661,6 +776,10 @@ module.exports = {
   step,
   combatStep,
   fireBullet,
+  performSwing,
+  angDiff,
+  roleOf,
+  isMelee,
   respawnRound,
   winnerSlot,
   pointInBulletBlocker,
@@ -687,4 +806,8 @@ module.exports = {
   BOOST_MAX_MS,
   BOOST_DURATION_MS,
   PLAYER_SUBSTEP_PX,
+  SWING_RANGE,
+  SWING_HALF_ANGLE,
+  SWING_COOLDOWN_MS,
+  SWING_DAMAGE,
 };
