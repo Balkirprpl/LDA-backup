@@ -601,17 +601,21 @@ OnlineCharSelect.wireSocket = function () {
     this.setStatus("Lost the connection. Go back and rejoin.", BAD);
     return;
   }
-  s.on("character_selected", function (data) {
+  // Named handlers + shutdown teardown: char-select is REVISITED on a rematch
+  // (O7f: gameover -> here -> match), and the socket is reused across all of it,
+  // so these listeners must be removed on shutdown or a second visit would stack
+  // duplicate handlers that fire into the previous (dead) scene instance.
+  var onCharSelected = function (data) {
     var slots = CS ? CS.toSlotDisplay(data, scene.ownSlot) : null;
     scene.renderSlots(slots);
-  });
-  s.on("settings_updated", function (data) {
+  };
+  var onSettings = function (data) {
     if (data && data.settings) {
       scene.settings = data.settings;
       scene.renderSettings();
     }
-  });
-  s.on("both_ready", function (data) {
+  };
+  var onBothReady = function (data) {
     // Both players locked in — carry everything into the match scene (O7d).
     scene.scene.start("OnlineMatch", {
       code: (data && data.code) || scene.roomCode,
@@ -620,16 +624,28 @@ OnlineCharSelect.wireSocket = function () {
       socket: scene.socket,
       ownSlot: scene.ownSlot,
     });
-  });
-  s.on("room_error", function (data) {
+  };
+  var onRoomError = function (data) {
     var reason = data && data.reason;
     var msg = (typeof window !== "undefined" && window.LobbyLogic)
       ? window.LobbyLogic.roomErrorMessage(reason)
       : "Something went wrong.";
     scene.setStatus(msg, BAD);
-  });
-  s.on("player_left", function () {
+  };
+  var onPlayerLeft = function () {
     scene.setStatus("The other player left the room.", BAD);
+  };
+  s.on("character_selected", onCharSelected);
+  s.on("settings_updated", onSettings);
+  s.on("both_ready", onBothReady);
+  s.on("room_error", onRoomError);
+  s.on("player_left", onPlayerLeft);
+  this.events.once("shutdown", function () {
+    s.off("character_selected", onCharSelected);
+    s.off("settings_updated", onSettings);
+    s.off("both_ready", onBothReady);
+    s.off("room_error", onRoomError);
+    s.off("player_left", onPlayerLeft);
   });
 };
 
@@ -777,6 +793,7 @@ OnlineMatch.init = function (data) {
   // receive time, same clock renderTime reads). Kept small by pruneBuffer.
   this.snapBuffer = [];
   this._lastPos = [null, null]; // for walk/idle anim detection, by slot
+  this._over = false; // set once on match_over so the transition fires exactly once
 
   // O7e input state (send-only; the authoritative result comes back in the next
   // snapshot — NO client prediction). All reset here so a rematch (O7f scene
@@ -837,11 +854,30 @@ OnlineMatch.create = function () {
   // Live snapshot stream (render-only; input is O7e). The scene renders fine
   // with NO socket at all — the static shell draws idle sprites at the spawns.
   if (this.socket) {
-    this.socket.on("snapshot", function (snap) {
+    // Named handlers + a shutdown teardown: the socket OUTLIVES this scene (it's
+    // reused across the rematch loop match->gameover->char-select->match), so
+    // every listener added here MUST be removed when the scene shuts down or a
+    // second match would run with duplicate handlers firing into a dead scene.
+    var onSnap = function (snap) {
       scene.onSnapshot(snap);
-    });
-    this.socket.on("player_left", function () {
+    };
+    // O7f: the match ended (score target or time limit). Carry the server's
+    // slot-indexed match_over payload into the online-gameover scene, which
+    // frames win/lose/tie by OUR OWN SLOT and offers a rematch within the SAME
+    // room (reusing this very socket + room code + ownSlot — no reconnect).
+    var onOver = function (data) {
+      scene.onMatchOver(data);
+    };
+    var onLeft = function () {
       scene.setStatus("The other player left the match.", BAD);
+    };
+    this.socket.on("snapshot", onSnap);
+    this.socket.on("match_over", onOver);
+    this.socket.on("player_left", onLeft);
+    this.events.once("shutdown", function () {
+      scene.socket.off("snapshot", onSnap);
+      scene.socket.off("match_over", onOver);
+      scene.socket.off("player_left", onLeft);
     });
     this.setStatus("Connected \u2014 waiting for the first snapshot\u2026", MUTED);
   } else {
@@ -1029,6 +1065,24 @@ OnlineMatch.onSnapshot = function (snap) {
     this._waiting = false;
     this.setStatus(this.socket ? "In match \u2014 rendering server snapshots." : "", MUTED);
   }
+};
+
+// O7f: the server declared the match over. Transition BOTH sessions to the
+// online-gameover scene, handing it the raw slot-indexed match_over payload (the
+// gameover scene frames win/lose/tie by ownSlot via GameOverLogic) plus the live
+// socket + room code + ownSlot so a rematch can re-arm within the SAME room.
+// Guarded so a duplicate match_over (or a straggling snapshot) can't fire twice.
+OnlineMatch.onMatchOver = function (data) {
+  if (this._over) return;
+  this._over = true;
+  this.scene.start("OnlineGameOver", {
+    matchOver: data || {},
+    code: (data && data.code) || this.roomCode,
+    players: this.players,
+    settings: this.settings,
+    socket: this.socket,
+    ownSlot: this.ownSlot,
+  });
 };
 
 OnlineMatch.update = function () {
@@ -1264,6 +1318,154 @@ function repeatChar(ch, n) {
 }
 
 // -------------------------------------------------------------------------
+// O7f — Match outcome + rematch.
+//
+// Reached from OnlineMatch on `match_over`. Shows the result framed by OUR OWN
+// SLOT — VICTORY / DEFEAT / DRAW (the null-winner tie is a first-class case, not
+// a blank) — plus the final per-slot scores. A "Rematch" control re-arms
+// readiness WITHIN THE SAME ROOM: it reuses the live socket + room code + ownSlot
+// and returns BOTH would-be players to char-select (O7c) with NO fresh
+// connect/create/join. "Back to menu" leaves to the chooser.
+//
+// All the win/lose/tie + score-line + rematch-target decisions are the pure
+// GameOverLogic module (gameover-logic.js); this scene is only Phaser glue.
+//
+// SERVER REENTRANCY (flagged to supervisor): the server does NOT currently reset
+// room.status from "finished" back to "lobby" after match_over, so a re-fired
+// player_ready/both_ready is ignored and the SECOND match can't actually start
+// until a small server fix lands. This client side is correct and complete: it
+// re-arms readiness via the existing events exactly as spec'd, deliberately
+// WITHOUT any client-side reconnect/reset hack.
+// -------------------------------------------------------------------------
+var GO = (typeof window !== "undefined" && window.GameOverLogic) || null;
+
+// Outcome -> headline color.
+var OUTCOME_COLOR = { win: "#6ec071", lose: "#e86a6a", tie: GOLD };
+
+var OnlineGameOver = new Phaser.Scene("OnlineGameOver");
+
+OnlineGameOver.init = function (data) {
+  this.matchOver = (data && data.matchOver) || {};
+  this.roomCode = (data && data.code) || "?????";
+  this.players = data && data.players;
+  this.settings = data && data.settings;
+  this.socket = data && data.socket;
+  this.ownSlot = data && typeof data.ownSlot === "number" ? data.ownSlot : 0;
+  // The render-ready, own-slot-framed result model (win/lose/tie + score lines).
+  this.model = GO
+    ? GO.resultModel(this.matchOver, this.ownSlot)
+    : { outcome: "tie", headline: "MATCH OVER", subline: "", scores: [0, 0], scoreLines: [] };
+};
+
+OnlineGameOver.create = function () {
+  var scene = this;
+  var W = this.scale.width;
+  var H = this.scale.height;
+  this.cameras.main.setBackgroundColor("#141020");
+
+  var m = this.model;
+
+  // ---- headline (VICTORY / DEFEAT / DRAW) -------------------------------
+  this.add
+    .text(W / 2, 120, m.headline, {
+      fontFamily: FONT,
+      fontSize: "72px",
+      color: OUTCOME_COLOR[m.outcome] || GOLD,
+    })
+    .setOrigin(0.5);
+  this.add
+    .text(W / 2, 182, m.subline || "", { fontFamily: FONT, fontSize: "18px", color: MUTED })
+    .setOrigin(0.5);
+
+  // ---- final scores, by slot -------------------------------------------
+  this.add
+    .text(W / 2, 250, "FINAL SCORE", { fontFamily: FONT, fontSize: "15px", color: MUTED, letterSpacing: 3 })
+    .setOrigin(0.5);
+  var lines = m.scoreLines || [];
+  var rowY = 290;
+  lines.forEach(function (line) {
+    var color = line.isWinner ? GOLD : line.isYou ? INK : "#b9b0c6";
+    scene.add
+      .text(W / 2 - 150, rowY, line.label, { fontFamily: FONT, fontSize: "20px", color: color })
+      .setOrigin(0, 0.5);
+    scene.add
+      .text(W / 2 + 150, rowY, String(line.score), {
+        fontFamily: "Consolas, monospace",
+        fontSize: "26px",
+        color: color,
+      })
+      .setOrigin(1, 0.5);
+    if (line.isWinner) {
+      scene.add
+        .text(W / 2 + 175, rowY, "\u2605", { fontFamily: FONT, fontSize: "20px", color: GOLD })
+        .setOrigin(0, 0.5);
+    }
+    rowY += 42;
+  });
+
+  // ---- controls ---------------------------------------------------------
+  this.rematchBtn = makeButton(this, W / 2, 470, "Rematch", OK, "#6ec071", function () {
+    scene.doRematch();
+  });
+  this.backBtn = makeButton(this, W / 2, 535, "Back to menu", "#333040", "#4a4658", function () {
+    window.location.href = "index.html";
+  });
+
+  // ---- status line ------------------------------------------------------
+  this.status = this.add
+    .text(W / 2, H - 28, "", { fontFamily: FONT, fontSize: "14px", color: MUTED, align: "center", wordWrap: { width: W - 140 } })
+    .setOrigin(0.5);
+
+  // If the opponent bails before we rematch, say so and disable the rematch.
+  if (this.socket) {
+    var onLeft = function () {
+      scene.setStatus("The other player left. Rematch is unavailable \u2014 back to menu.", BAD);
+      setButtonEnabled(scene.rematchBtn, false);
+    };
+    this.socket.on("player_left", onLeft);
+    this.events.once("shutdown", function () {
+      scene.socket.off("player_left", onLeft);
+    });
+  } else {
+    setButtonEnabled(this.rematchBtn, false);
+    this.setStatus("Offline preview \u2014 no connection to rematch.", MUTED);
+  }
+
+  console.log("O7f gameover:", m.outcome, "room", this.roomCode, "ownSlot", this.ownSlot, "scores", m.scores);
+};
+
+// Rematch: re-arm readiness within the SAME room, reusing the live socket + room
+// code + ownSlot (NO reconnect, NO new room). GameOverLogic.rematchTarget encodes
+// the rule and refuses if the context can't support a no-reconnect rematch.
+OnlineGameOver.doRematch = function () {
+  var target = GO
+    ? GO.rematchTarget({ socket: this.socket, code: this.roomCode, ownSlot: this.ownSlot })
+    : null;
+  if (!target) {
+    this.setStatus("Can't rematch \u2014 connection lost. Back to menu to start over.", BAD);
+    setButtonEnabled(this.rematchBtn, false);
+    return;
+  }
+  // Return BOTH would-be players to char-select (O7c), carrying the SAME socket,
+  // code and slot. Readiness is naturally re-armed: char-select starts not-ready,
+  // so each player must re-pick + re-confirm, and the server's existing
+  // player_ready/both_ready drive the second match (once the server resets the
+  // finished room — see the reentrancy note above).
+  this.setStatus("Re-arming for a rematch\u2026", OK);
+  this.scene.start(target.scene, {
+    code: target.code,
+    socket: target.socket,
+    ownSlot: target.ownSlot,
+  });
+};
+
+OnlineGameOver.setStatus = function (text, color) {
+  if (!this.status) return;
+  this.status.setText(text || "");
+  if (color) this.status.setColor(color);
+};
+
+// -------------------------------------------------------------------------
 var config = {
   type: Phaser.AUTO,
   width: 1024,
@@ -1274,7 +1476,7 @@ var config = {
     parent: "main",
     autoCenter: Phaser.Scale.CENTER_BOTH,
   },
-  scene: [OnlineLobby, OnlineCharSelect, OnlineMatch],
+  scene: [OnlineLobby, OnlineCharSelect, OnlineMatch, OnlineGameOver],
 };
 
 new Phaser.Game(config);
