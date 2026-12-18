@@ -894,7 +894,12 @@ OnlineMatch.create = function () {
 
 OnlineMatch.buildArena = function () {
   var self = this;
-  this.add.image(512, 310, "mapa"); // background
+  // F2: background sits BELOW the players. In the frozen local game players are
+  // created right after this image and before every obstacle, so by display-list
+  // order they render BEHIND the pillars/walls/lakes/overlay. We reproduce that
+  // z-order with explicit depths: bg (-2) < players (-1, set in buildActors) <
+  // arena art (0..2). Bullets/aim/HUD stay above (online-only overlays).
+  this.add.image(512, 310, "mapa").setDepth(-2); // background
   function place(list, depth) {
     list.forEach(function (row) {
       var img = self.add.image(row[0], row[1], row[2]);
@@ -943,7 +948,10 @@ OnlineMatch.buildActors = function () {
   var chars = this.slotCharacters();
   this.pSprites = [0, 1].map(function (slot) {
     var sp = MATCH_SPAWNS[slot];
-    var spr = self.add.sprite(sp.x, sp.y, "dude").setScale(2).setDepth(10);
+    // F2: players render BEHIND the arena obstacle art (pillars/walls/lakes/
+    // overlay, depths 0..2), matching the frozen local game's display-list order
+    // (see buildArena). Depth -1 keeps them just above the background (-2).
+    var spr = self.add.sprite(sp.x, sp.y, "dude").setScale(2).setDepth(-1);
     spr.setFrame(chars[slot] === "player2" ? 10 : 0);
     return spr;
   });
@@ -1240,7 +1248,10 @@ OnlineMatch.renderFrame = function (frame) {
   }
 
   this.renderAim(frame.players || []);
-  this.renderBullets(frame.bullets || []);
+  // F3: bullets face their travel direction. A bullet flies straight along the
+  // aim it was fired with; the snapshot carries only {slot,x,y}, so we read the
+  // owning slot's current aim (that direction for the star's whole ~400ms life).
+  this.renderBullets(frame.bullets || [], bySlot);
 
   var s = frame.scores || [];
   this.scoreText.setText((s[0] || 0) + "  \u2013  " + (s[1] || 0));
@@ -1289,7 +1300,7 @@ OnlineMatch.renderAim = function (players) {
   });
 };
 
-OnlineMatch.renderBullets = function (bullets) {
+OnlineMatch.renderBullets = function (bullets, playersBySlot) {
   // Grow the pool as needed; reuse + hide the rest (bullets are short-lived).
   for (var i = 0; i < Math.max(bullets.length, this.bulletPool.length); i++) {
     var spr = this.bulletPool[i];
@@ -1299,6 +1310,13 @@ OnlineMatch.renderBullets = function (bullets) {
         this.bulletPool[i] = spr;
       }
       spr.setVisible(true).setPosition(bullets[i].x, bullets[i].y);
+      // F3: orient the star to its flight direction = its shooter's aim (radians,
+      // screen-space atan2, same frame as the server). The -55rad offset is the
+      // EXACT local art offset (frozen main.js Bullet.fire, L125) so the online
+      // star sits at the identical angle the local game draws.
+      var owner = playersBySlot ? playersBySlot[bullets[i].slot] : null;
+      var baim = owner && typeof owner.aim === "number" ? owner.aim : 0;
+      spr.rotation = baim - 55;
     } else if (spr) {
       spr.setVisible(false);
     }
