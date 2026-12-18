@@ -682,33 +682,447 @@ OnlineCharSelect.setStatus = function (text, color) {
 };
 
 // -------------------------------------------------------------------------
-// O7d match stub — O7d fills this in. Proves both_ready lands here with the
-// slot list, settings, own-slot and live socket intact.
+// O7d — Match scene shell + snapshot-interpolation render.
+//
+// The online-main scene. Draws the arena from the SAME source art as the frozen
+// local game (public/main.js create(), read-only reference) — the layout is the
+// server's authority (server/geometry.js was itself transcribed verbatim from
+// those same local positions, so placing the art here at the local coordinates
+// reproduces the authoritative layout 1:1). Renders both players' sprites +
+// bullets + a HUD (hp / ammo / reloading / aim / boost charge / scores) PURELY
+// from the server's `snapshot` events.
+//
+// NO local movement sim, NO client prediction (O7 ground rule): positions come
+// ONLY from interpolating between the last two received snapshots, so the 30Hz
+// server ticks render smoothly at display framerate. All the non-visual math is
+// the pure InterpLogic module (interp-logic.js) — this scene is just Phaser glue
+// on top of it: a receive buffer + a render clock + sprite/HUD updates.
+//
+// Everything is BY SLOT (no socket id). ownSlot (carried from O7c) only decides
+// which panel/sprite is framed as "YOU". Input/aim/fire/boost WIRING is O7e;
+// O7d is render-only, so a static shell with no input (and even no connection)
+// is the expected state here.
 // -------------------------------------------------------------------------
+var IL = (typeof window !== "undefined" && window.InterpLogic) || null;
+
+// Client-side mirrors of server constants (server/sim.js). The server stays
+// authoritative; these only seed the zero-connection idle shell + HUD maxima.
+var ARENA_W = 1024;
+var ARENA_H = 620;
+var MATCH_SPAWNS = [
+  { x: 100, y: 340 }, // slot 0 (host) — local player2/WASD spawn
+  { x: 924, y: 340 }, // slot 1 (guest) — local player/arrows spawn
+];
+var MATCH_MAX_HP = 3; // server MAX_HP (local player2life = 3)
+var MATCH_MAX_AMMO = 6; // server MAX_AMMO (local ammo = 6)
+var DEFAULT_AIM = [0, Math.PI]; // slot 0 looks right, slot 1 looks left
+
+// How long a snapshot stays in the receive buffer past "now" before pruning.
+// Must comfortably exceed INTERP_DELAY so the bracketing pair is always present.
+var BUFFER_KEEP_MS = 1000;
+
+// Arena art transcribed from the FROZEN local scene (public/main.js create(),
+// ~L296-345). Same textures, same centers — read-only reference, nothing in the
+// local build is touched. `depth` pilars (pilar1-4) are the behind-the-strip
+// visual pieces; the thin `pilar` rects are the real blockers (both drawn here
+// for visual fidelity, matching local).
+var ARENA_PLATFORMS = [
+  [713, 40, "ground"], [310, 40, "ground"], [310, 610, "ground"], [713, 610, "ground"],
+  [-100, 300, "ground"], [-100, 415, "ground"], [1124, 300, "ground"], [1124, 415, "ground"],
+  [90, 558, "groundvert"], [934, 558, "groundvert"], [90, 157, "groundvert"],
+  [934, 157, "groundvert"], [-15, 310, "groundvert"], [1039, 310, "groundvert"],
+];
+var ARENA_DEPTH = [[224, 160, "pilar1"], [800, 161, "pilar2"], [798, 478, "pilar3"], [224, 497, "pilar4"]];
+var ARENA_PILARS = [[224, 175, "pilar"], [800, 175, "pilar"], [798, 493, "pilar"], [224, 497, "pilar"]];
+var ARENA_LAKES = [
+  [422, 314, "lake1"], [422, 230, "lake2"], [477, 173, "lake3"], [511, 130, "lake4"],
+  [374, 485, "lakea"], [485, 500, "lakeb"], [513, 553, "lakec"],
+];
+var ARENA_TORCHES = [[32, 300], [992, 300], [288, 44], [736, 44]];
+var ARENA_FLAGS = [[417, 46], [607, 46]];
+
 var OnlineMatch = new Phaser.Scene("OnlineMatch");
 
 OnlineMatch.init = function (data) {
   this.roomCode = (data && data.code) || "?????";
-  this.players = data && data.players;
+  this.players = data && data.players; // O7c slot display model (per-slot .character)
   this.settings = data && data.settings;
   this.socket = data && data.socket;
   this.ownSlot = data && typeof data.ownSlot === "number" ? data.ownSlot : 1;
+
+  // Interpolation state: a time-ordered buffer of { t, snap } (t = client
+  // receive time, same clock renderTime reads). Kept small by pruneBuffer.
+  this.snapBuffer = [];
+  this._lastPos = [null, null]; // for walk/idle anim detection, by slot
+};
+
+// Monotonic client clock in ms. performance.now() when available (immune to
+// wall-clock jumps), else Date.now(). Used for BOTH recording snapshot receipt
+// and computing the render instant, so the two are always on one timeline.
+OnlineMatch.clock = function () {
+  return typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+};
+
+OnlineMatch.preload = function () {
+  // The online build is a separate Phaser app, so the match scene loads the
+  // shared local art itself (read-only; the frozen local game is untouched).
+  this.load.image("mapa", "assets/mapaaaa.png");
+  this.load.image("mapa1", "assets/mapa1.png");
+  this.load.image("ground", "assets/platform.png");
+  this.load.image("groundvert", "assets/platformvert.png");
+  this.load.image("pilar", "assets/pilar.png");
+  this.load.image("pilar1", "assets/pilar1.png");
+  this.load.image("pilar2", "assets/pilar2.png");
+  this.load.image("pilar3", "assets/pilar3.png");
+  this.load.image("pilar4", "assets/pilar4.png");
+  this.load.image("lake1", "assets/lake1.png");
+  this.load.image("lake2", "assets/lake2.png");
+  this.load.image("lake3", "assets/lake3.png");
+  this.load.image("lake4", "assets/lake4.png");
+  this.load.image("lakea", "assets/lakea.png");
+  this.load.image("lakeb", "assets/lakeb.png");
+  this.load.image("lakec", "assets/lakec.png");
+  this.load.image("starblue", "assets/starblue.png");
+  // The in-game player sprite is the small "dude" sheet (NOT the big char-select
+  // sheet): 17x20 frames, scale 2, exactly as local main.js.
+  this.load.spritesheet("dude", "assets/dude2.png", { frameWidth: 17, frameHeight: 20 });
+  this.load.spritesheet("tocha", "assets/tocha.png", { frameWidth: 14, frameHeight: 30 });
+  this.load.spritesheet("flag", "assets/flag.png", { frameWidth: 38, frameHeight: 44 });
 };
 
 OnlineMatch.create = function () {
-  var W = this.scale.width;
-  var H = this.scale.height;
+  var scene = this;
   this.cameras.main.setBackgroundColor("#0d0a14");
-  this.add.text(W / 2, H / 2 - 30, "Match starting\u2026", { fontFamily: FONT, fontSize: "32px", color: GOLD }).setOrigin(0.5);
-  this.add
-    .text(W / 2, H / 2 + 20, "Room " + this.roomCode + " \u2014 arena + play coming in O7d", {
-      fontFamily: FONT,
-      fontSize: "15px",
-      color: MUTED,
-    })
-    .setOrigin(0.5);
-  console.log("O7d match stub reached:", this.roomCode, "ownSlot", this.ownSlot, "settings", this.settings);
+
+  this.buildArena();
+  this.buildAnims();
+  this.buildActors();
+  this.buildHud();
+
+  // Live snapshot stream (render-only; input is O7e). The scene renders fine
+  // with NO socket at all — the static shell draws idle sprites at the spawns.
+  if (this.socket) {
+    this.socket.on("snapshot", function (snap) {
+      scene.onSnapshot(snap);
+    });
+    this.socket.on("player_left", function () {
+      scene.setStatus("The other player left the match.", BAD);
+    });
+    this.setStatus("Connected \u2014 waiting for the first snapshot\u2026", MUTED);
+  } else {
+    this.setStatus("Offline preview (no connection) \u2014 static shell.", MUTED);
+  }
+
+  // First paint: the zero-connection idle shell (spawns + full hp/ammo/boost).
+  this.renderFrame(this.idleFrame());
+
+  console.log("O7d match scene:", this.roomCode, "ownSlot", this.ownSlot, "socket?", !!this.socket);
 };
+
+// ---- build steps ---------------------------------------------------------
+
+OnlineMatch.buildArena = function () {
+  var self = this;
+  this.add.image(512, 310, "mapa"); // background
+  function place(list, depth) {
+    list.forEach(function (row) {
+      var img = self.add.image(row[0], row[1], row[2]);
+      if (depth != null) img.setDepth(depth);
+    });
+  }
+  place(ARENA_DEPTH, 0); // behind the thin pilar strips
+  place(ARENA_PLATFORMS, 1);
+  place(ARENA_PILARS, 1);
+  place(ARENA_LAKES, 1);
+  this.add.image(512, 310, "mapa1").setDepth(2); // foreground map overlay
+  // Animated decoration (torches + flags), same as local.
+  ARENA_TORCHES.forEach(function (t) {
+    self.add.sprite(t[0], t[1], "tocha").setDepth(2).play("m_tocha");
+  });
+  ARENA_FLAGS.forEach(function (f) {
+    self.add.sprite(f[0], f[1], "flag").setDepth(2).play("m_flag");
+  });
+};
+
+OnlineMatch.buildAnims = function () {
+  // dude sheet: player1 walk 0-3, player2 walk2 10-13 (local main.js). Keyed
+  // per scene with exists-guards so a scene restart (rematch, O7f) is safe.
+  var defs = [
+    ["m_walk", "dude", 0, 3, 10, -1],
+    ["m_walk2", "dude", 10, 13, 10, -1],
+    ["m_tocha", "tocha", 0, 10, 10, -1],
+    ["m_flag", "flag", 0, 7, 10, -1],
+  ];
+  var self = this;
+  defs.forEach(function (d) {
+    if (!self.anims.exists(d[0])) {
+      self.anims.create({
+        key: d[0],
+        frames: self.anims.generateFrameNumbers(d[1], { start: d[2], end: d[3] }),
+        frameRate: d[4],
+        repeat: d[5],
+      });
+    }
+  });
+};
+
+OnlineMatch.buildActors = function () {
+  // One player sprite per slot, plus a reusable bullet pool and an aim overlay.
+  var self = this;
+  var chars = this.slotCharacters();
+  this.pSprites = [0, 1].map(function (slot) {
+    var sp = MATCH_SPAWNS[slot];
+    var spr = self.add.sprite(sp.x, sp.y, "dude").setScale(2).setDepth(10);
+    spr.setFrame(chars[slot] === "player2" ? 10 : 0);
+    return spr;
+  });
+  this.bulletPool = [];
+  this.aimGfx = this.add.graphics().setDepth(12);
+};
+
+OnlineMatch.buildHud = function () {
+  var W = ARENA_W;
+  this.hudDepth = 20;
+
+  // Scoreboard, top center.
+  this.scoreText = this.add
+    .text(W / 2, 22, "0  \u2013  0", { fontFamily: "Consolas, monospace", fontSize: "30px", color: GOLD })
+    .setOrigin(0.5)
+    .setDepth(this.hudDepth);
+  this.add
+    .text(W / 2, 48, "Room " + this.roomCode, { fontFamily: FONT, fontSize: "12px", color: MUTED })
+    .setOrigin(0.5)
+    .setDepth(this.hudDepth);
+
+  // Per-slot panels: slot 0 top-left, slot 1 top-right (mirror).
+  this.hud = [this.buildHudPanel(0), this.buildHudPanel(1)];
+
+  // Status line, bottom center.
+  this.status = this.add
+    .text(W / 2, ARENA_H - 16, "", { fontFamily: FONT, fontSize: "13px", color: MUTED })
+    .setOrigin(0.5)
+    .setDepth(this.hudDepth);
+};
+
+OnlineMatch.buildHudPanel = function (slot) {
+  var left = slot === 0;
+  var x = left ? 16 : ARENA_W - 16;
+  var ox = left ? 0 : 1; // text origin x (left- vs right-aligned)
+  var isYou = slot === this.ownSlot;
+  var depth = this.hudDepth;
+  var bg = this.add
+    .rectangle(left ? 10 : ARENA_W - 10, 70, 190, 86, 0x0d0a14, 0.55)
+    .setOrigin(left ? 0 : 1, 0)
+    .setStrokeStyle(1, isYou ? 0xe8c268 : 0x45405a)
+    .setDepth(depth);
+  var name = this.add
+    .text(x, 78, "Player " + (slot + 1) + (isYou ? "  \u2014 YOU" : ""), {
+      fontFamily: FONT,
+      fontSize: "14px",
+      color: isYou ? GOLD : INK,
+    })
+    .setOrigin(ox, 0)
+    .setDepth(depth);
+  var hp = this.add
+    .text(x, 100, "", { fontFamily: FONT, fontSize: "18px", color: ACCENT_HI })
+    .setOrigin(ox, 0)
+    .setDepth(depth);
+  var ammo = this.add
+    .text(x, 124, "", { fontFamily: "Consolas, monospace", fontSize: "13px", color: INK })
+    .setOrigin(ox, 0)
+    .setDepth(depth);
+  // Boost charge bar (0..1). Background + fill; fill grows from the panel's edge.
+  var barW = 150;
+  var barX = left ? x : x - barW;
+  var barBg = this.add.rectangle(barX, 148, barW, 8, 0x2a2733, 1).setOrigin(0, 0.5).setDepth(depth);
+  // Fill is scaled horizontally (scaleX = charge) rather than resized, which is
+  // the reliable way to grow a Shape from its left edge in Phaser 3.19.
+  var barFill = this.add.rectangle(barX, 148, barW, 8, 0x4caf50, 1).setOrigin(0, 0.5).setDepth(depth);
+  return { slot: slot, bg: bg, name: name, hp: hp, ammo: ammo, barBg: barBg, barFill: barFill, barW: barW };
+};
+
+// ---- slot helpers --------------------------------------------------------
+
+// Characters by slot from the O7c handoff, defaulting to the per-slot roster id.
+OnlineMatch.slotCharacters = function () {
+  var out = ["player1", "player2"];
+  var p = this.players;
+  if (p) {
+    for (var slot = 0; slot < 2; slot++) {
+      var entry = Array.isArray(p) ? p[slot] : p[slot];
+      if (entry && entry.character) out[slot] = entry.character;
+    }
+  }
+  return out;
+};
+
+// The zero-connection shell frame: both players idle at their spawns, full
+// hp/ammo, full boost, 0-0. Same shape as an interpolate() result.
+OnlineMatch.idleFrame = function () {
+  var chars = this.slotCharacters();
+  return {
+    tick: 0,
+    players: [0, 1].map(function (slot) {
+      var sp = MATCH_SPAWNS[slot];
+      return {
+        slot: slot,
+        character: chars[slot],
+        x: sp.x,
+        y: sp.y,
+        aim: DEFAULT_AIM[slot],
+        hp: MATCH_MAX_HP,
+        ammo: MATCH_MAX_AMMO,
+        reloading: false,
+        boost: 1,
+        present: true,
+        interpolated: false,
+      };
+    }),
+    bullets: [],
+    scores: [0, 0],
+  };
+};
+
+// ---- snapshot intake + render loop --------------------------------------
+
+OnlineMatch.onSnapshot = function (snap) {
+  if (!snap || typeof snap !== "object") return;
+  // Append in arrival order with a client receive timestamp; prune the tail.
+  this.snapBuffer.push({ t: this.clock(), snap: snap });
+  if (IL) this.snapBuffer = IL.pruneBuffer(this.snapBuffer, this.clock(), BUFFER_KEEP_MS);
+  if (this._waiting !== false) {
+    this._waiting = false;
+    this.setStatus(this.socket ? "In match \u2014 rendering server snapshots." : "", MUTED);
+  }
+};
+
+OnlineMatch.update = function () {
+  var frame;
+  if (!IL || this.snapBuffer.length === 0) {
+    // No interpolation module or no data yet: hold the static idle shell.
+    frame = this.idleFrame();
+  } else {
+    var renderTime = this.clock() - IL.INTERP_DELAY_MS;
+    var pair = IL.sampleBuffer(this.snapBuffer, renderTime);
+    frame = IL.interpolate(pair.prev, pair.next, pair.alpha);
+    if (!frame.players || frame.players.length === 0) frame = this.idleFrame();
+  }
+  this.renderFrame(frame);
+};
+
+// Render one frame (interpolated or idle) — purely from the frame data.
+OnlineMatch.renderFrame = function (frame) {
+  var bySlot = {};
+  (frame.players || []).forEach(function (p) {
+    bySlot[p.slot] = p;
+  });
+
+  for (var slot = 0; slot < 2; slot++) {
+    var spr = this.pSprites[slot];
+    var p = bySlot[slot];
+    if (!p || !p.present) {
+      spr.setVisible(false);
+      this.renderHudPanel(slot, null);
+      continue;
+    }
+    spr.setVisible(true).setPosition(p.x, p.y);
+    // Face the aim direction (cos(aim) < 0 => looking left).
+    spr.setFlipX(Math.cos(p.aim) < 0);
+    // Walk when moving between frames, idle otherwise (no movement sim — this
+    // is purely a visual read of the interpolated position delta).
+    var last = this._lastPos[slot];
+    var moving = last && Math.abs(p.x - last.x) + Math.abs(p.y - last.y) > 0.4;
+    var walkKey = p.character === "player2" ? "m_walk2" : "m_walk";
+    var idleFrameIdx = p.character === "player2" ? 10 : 0;
+    // Phaser 3.19: read the current anim key off `currentAnim` (no getName()).
+    var curKey = spr.anims.currentAnim ? spr.anims.currentAnim.key : null;
+    if (moving) {
+      if (!spr.anims.isPlaying || curKey !== walkKey) spr.play(walkKey, true);
+    } else {
+      spr.anims.stop();
+      spr.setFrame(idleFrameIdx);
+    }
+    this._lastPos[slot] = { x: p.x, y: p.y };
+    this.renderHudPanel(slot, p);
+  }
+
+  this.renderAim(frame.players || []);
+  this.renderBullets(frame.bullets || []);
+
+  var s = frame.scores || [];
+  this.scoreText.setText((s[0] || 0) + "  \u2013  " + (s[1] || 0));
+};
+
+OnlineMatch.renderHudPanel = function (slot, p) {
+  var h = this.hud[slot];
+  if (!h) return;
+  if (!p) {
+    h.hp.setText("\u2014");
+    h.ammo.setText("waiting\u2026");
+    h.barFill.scaleX = 0;
+    return;
+  }
+  var hp = Math.max(0, Math.min(MATCH_MAX_HP, p.hp));
+  h.hp.setText(repeatChar("\u2665", hp) + repeatChar("\u2661", MATCH_MAX_HP - hp));
+  if (p.reloading) {
+    h.ammo.setText("RELOADING\u2026").setColor(GOLD);
+  } else {
+    h.ammo.setText("AMMO " + Math.max(0, p.ammo) + "/" + MATCH_MAX_AMMO).setColor(INK);
+  }
+  // Boost bar: width scales with the 0..1 charge; gold+full when ready to dash.
+  var frac = Math.max(0, Math.min(1, p.boost));
+  h.barFill.scaleX = frac;
+  h.barFill.setFillStyle(frac >= 1 ? 0xe8c268 : 0x4caf50, 1);
+};
+
+OnlineMatch.renderAim = function (players) {
+  var g = this.aimGfx;
+  g.clear();
+  var self = this;
+  players.forEach(function (p) {
+    if (!p.present) return;
+    var you = p.slot === self.ownSlot;
+    var color = p.slot === 0 ? 0xe8c268 : 0xe74c3c;
+    var len = 34;
+    var ex = p.x + Math.cos(p.aim) * len;
+    var ey = p.y + Math.sin(p.aim) * len;
+    g.lineStyle(you ? 3 : 2, color, you ? 0.95 : 0.7);
+    g.beginPath();
+    g.moveTo(p.x, p.y - 18); // start near the sprite's torso, not its feet
+    g.lineTo(ex, ey - 18);
+    g.strokePath();
+    g.fillStyle(color, 1);
+    g.fillCircle(ex, ey - 18, 3);
+  });
+};
+
+OnlineMatch.renderBullets = function (bullets) {
+  // Grow the pool as needed; reuse + hide the rest (bullets are short-lived).
+  for (var i = 0; i < Math.max(bullets.length, this.bulletPool.length); i++) {
+    var spr = this.bulletPool[i];
+    if (i < bullets.length) {
+      if (!spr) {
+        spr = this.add.image(-20, -20, "starblue").setScale(0.17).setDepth(11);
+        this.bulletPool[i] = spr;
+      }
+      spr.setVisible(true).setPosition(bullets[i].x, bullets[i].y);
+    } else if (spr) {
+      spr.setVisible(false);
+    }
+  }
+};
+
+OnlineMatch.setStatus = function (text, color) {
+  if (!this.status) return;
+  this.status.setText(text || "");
+  if (color) this.status.setColor(color);
+};
+
+function repeatChar(ch, n) {
+  var s = "";
+  for (var i = 0; i < n; i++) s += ch;
+  return s;
+}
 
 // -------------------------------------------------------------------------
 var config = {
