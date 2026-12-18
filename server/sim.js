@@ -460,13 +460,25 @@ function combatStep(room) {
   }
   c.bullets = survivors;
 
-  // 3) Scoring. Each kill awards the shooter a point. The first point that
-  //    reaches the target ends the match; otherwise the round resets.
-  for (const shooterSlot of kills) {
-    c.scores[shooterSlot] = (c.scores[shooterSlot] || 0) + 1;
-    if (c.targetScore > 0 && c.scores[shooterSlot] >= c.targetScore) {
-      return { reason: "score", scores: c.scores.slice(), winner: shooterSlot };
+  // 3) Scoring. Apply ALL of this tick's kills to the scores FIRST, then decide
+  //    whether the match ends — never return on the first target-reaching kill.
+  //    A simultaneous mutual kill at match point (both bullets land the same
+  //    tick) therefore records BOTH points, and the winner is decided by the
+  //    shared tie rule (winnerSlot: sole leader, or null on an equal top score),
+  //    NOT by bullet-processing order — which used to hand every such double-KO
+  //    to slot 0 (the host), silently dropping slot 1's point. See QA O6 report.
+  if (kills.length > 0) {
+    for (const shooterSlot of kills) {
+      c.scores[shooterSlot] = (c.scores[shooterSlot] || 0) + 1;
     }
+    if (c.targetScore > 0 && c.scores.some((s) => s >= c.targetScore)) {
+      // Someone reached the target this tick -> match over. winnerSlot returns
+      // the sole leader, or null when the top scores are equal (DRAW) — the
+      // same rule the time-limit path uses, so both paths tie-break identically.
+      return { reason: "score", scores: c.scores.slice(), winner: winnerSlot(c.scores) };
+    }
+    // No one reached the target: this tick's kill(s) just end the round. A single
+    // reset covers them all — respawnRound is a full reset, so N calls == 1.
     respawnRound(room);
   }
   return null;
