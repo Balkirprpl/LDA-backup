@@ -1330,12 +1330,12 @@ function repeatChar(ch, n) {
 // All the win/lose/tie + score-line + rematch-target decisions are the pure
 // GameOverLogic module (gameover-logic.js); this scene is only Phaser glue.
 //
-// SERVER REENTRANCY (flagged to supervisor): the server does NOT currently reset
-// room.status from "finished" back to "lobby" after match_over, so a re-fired
-// player_ready/both_ready is ignored and the SECOND match can't actually start
-// until a small server fix lands. This client side is correct and complete: it
-// re-arms readiness via the existing events exactly as spec'd, deliberately
-// WITHOUT any client-side reconnect/reset hack.
+// SERVER REENTRANCY (O6d, landed): "Rematch" emits a dedicated `rematch` event
+// that returns the FINISHED room to "lobby" (clears picks/readiness, drops the
+// finished scores; sim.startMatch re-seeds everything, scores -> 0). EITHER
+// player's rematch re-arms the room; both must then re-pick + re-confirm, and
+// the existing player_ready/both_ready re-fires startMatch for match #2 — all
+// within the SAME room, no reconnect/re-create/re-join.
 // -------------------------------------------------------------------------
 var GO = (typeof window !== "undefined" && window.GameOverLogic) || null;
 
@@ -1446,11 +1446,15 @@ OnlineGameOver.doRematch = function () {
     setButtonEnabled(this.rematchBtn, false);
     return;
   }
+  // Ask the server to re-arm the FINISHED room back to the lobby so the SAME
+  // room can run a second match (O6d). Dedicated `rematch` event — not a silent
+  // player_ready side-effect — so the reset is explicit; EITHER player's rematch
+  // is enough, and the server ignores it in a non-finished room.
+  if (this.socket) this.socket.emit("rematch");
   // Return BOTH would-be players to char-select (O7c), carrying the SAME socket,
   // code and slot. Readiness is naturally re-armed: char-select starts not-ready,
   // so each player must re-pick + re-confirm, and the server's existing
-  // player_ready/both_ready drive the second match (once the server resets the
-  // finished room — see the reentrancy note above).
+  // player_ready/both_ready drive the second match.
   this.setStatus("Re-arming for a rematch\u2026", OK);
   this.scene.start(target.scene, {
     code: target.code,

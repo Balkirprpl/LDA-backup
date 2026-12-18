@@ -83,6 +83,26 @@ class Room {
     }));
   }
 
+  // Return a FINISHED room to the pre-match lobby so the SAME members (same
+  // slots, same sockets, same host-chosen settings) can play another match
+  // without any reconnect/re-create/re-join (O6d). Clears each player's pick +
+  // readiness so both must re-pick and re-confirm before the next both_ready,
+  // and drops the finished match's authoritative state. Scores are NOT held at
+  // room level — sim.startMatch rebuilds room.combat (scores all 0) on the next
+  // start — but we null it here too so a lobby-status room never carries stale
+  // finished-match scores. Sockets, slots and settings are deliberately kept.
+  rearmForRematch() {
+    this.status = "lobby";
+    for (const id of this.sockets) {
+      if (this.players[id]) {
+        this.players[id].character = null;
+        this.players[id].ready = false;
+      }
+    }
+    this.combat = null; // re-seeded (scores -> 0) by sim.startMatch
+    this.state = null;
+  }
+
   // Both slots filled, each has picked a character and confirmed ready.
   bothReady() {
     return (
@@ -253,6 +273,40 @@ function registerRoomHandlers(io, socket, manager) {
     me.ready = payload && typeof payload.ready === "boolean" ? payload.ready : true;
     io.to(room.code).emit("character_selected", { code: room.code, players: room.playerList() });
     maybeBothReady(io, room);
+  });
+
+  // rematch: a FINISHED room's members ask to play again WITHOUT leaving or
+  // rejoining (same sockets, same slots, same host-chosen settings) — the fix
+  // for the O7f gap where a finished room never returned to the lobby, so a
+  // re-fired both_ready was ignored and no 2nd match could start (O6d).
+  //
+  // COORDINATION MODEL (either-resets, both-re-ready): EITHER player's rematch
+  // is enough to re-arm the room back to "lobby"; the OTHER player's rematch
+  // then arrives while the room is already "lobby" and is a harmless no-op (the
+  // guard below). From there the EXISTING select_character/player_ready ->
+  // both_ready path re-fires sim.startMatch for match #2 — so BOTH players must
+  // still re-pick + re-confirm before it actually starts (that re-ready gate is
+  // the "both agree" coordination). A player who clicks Back instead of
+  // rematching simply disconnects: the existing disconnect handler emits
+  // player_left to the survivor, so the other side is told, never left hanging.
+  //
+  // GUARDED on status: we ONLY re-arm a "finished" room. A rematch in an
+  // "in_progress" room (stray / mid-match) or an already-"lobby" room (the 2nd
+  // player, or a room that never started) is ignored safely — no double reset,
+  // and critically no second sim loop (sim.startMatch stays gated on "lobby" +
+  // no existing loop, so a double-start is impossible either way).
+  socket.on("rematch", () => {
+    const room = manager.findBySocket(socket.id);
+    if (!room) {
+      socket.emit("room_error", { reason: "not_in_room" });
+      return;
+    }
+    if (room.status !== "finished") return; // only a finished room re-arms
+    room.rearmForRematch();
+    // Refresh both char-select panels to the cleared pre-match state. Reuses
+    // O3's existing character_selected event — no new client contract — so a
+    // player already back in char-select sees the reset picks immediately.
+    io.to(room.code).emit("character_selected", { code: room.code, players: room.playerList() });
   });
 
   // set_settings {targetScore?, timeLimitMs?}: HOST-only. Validates against the
