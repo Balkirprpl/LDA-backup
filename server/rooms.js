@@ -292,9 +292,10 @@ function registerRoomHandlers(io, socket, manager) {
     io.to(room.code).emit("settings_updated", { code: room.code, settings: room.settings });
   });
 
-  // player_input {up?,down?,left?,right?}: buffer this socket's LATEST movement
-  // intent (last-write-wins). High-frequency event: no error replies, and a
-  // socket not in a room is simply ignored. The 30Hz loop reads this buffer.
+  // player_input {up?,down?,left?,right?,boost?}: buffer this socket's LATEST
+  // movement intent (last-write-wins). `boost` is a HELD dash intent (O6b), gated
+  // server-side by the player's budget. High-frequency event: no error replies,
+  // and a socket not in a room is simply ignored. The 30Hz loop reads this buffer.
   socket.on("player_input", (payload) => {
     const room = manager.findBySocket(socket.id);
     if (!room) return;

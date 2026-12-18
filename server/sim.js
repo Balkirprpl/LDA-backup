@@ -78,6 +78,47 @@
 //   * Bullets are modelled as a POINT for collision (local bullet is 15x15 at
 //     scale 0.17 ≈ 2.5px, negligible); movement is sub-stepped each tick so a
 //     fast bullet cannot tunnel through a thin pilar (48x7) or a player body.
+//
+// O6b adds the local BOOST dash (space -> speed burst on a limited budget),
+// authoritative + framerate-independent. Transcribed from the frozen local
+// public/main.js update() boost block (L664-685) + its respawn resets (L718,
+// L732). The local model, at ~60fps:
+//   - base speeds: x=160 cardinal, xdiag=113.137 per-axis (the sim's SPEED/DIAG).
+//   - `boosttime` is the budget, an int that climbs +1 per NON-boost frame while
+//     <=100, so it caps at 101 (L681-683). Boost is allowed ONLY when fully
+//     charged: the gate is `space.isDown && boosttime > 100`, i.e. boosttime===101
+//     (L665). So you cannot boost until the budget is full.
+//   - while boosting (L665-674): x=1000 cardinal, xdiag=601.04 per-axis; a second
+//     counter `temposla` counts boost frames and, once temposla>5 (the 6th boost
+//     frame), dumps the whole budget: boosttime=0, temposla=0. => a boost lasts 6
+//     frames then the budget empties and must fully recharge (101 frames) before
+//     the next boost. There is NO separate cooldown — the recharge IS the cooldown.
+//   - respawn (colisao/hit) resets boosttime=0 (L718,L732): you start a round, and
+//     restart after every point, with an EMPTY boost budget.
+// Converted to wall-clock ms (the server is 30Hz, not 60fps, so a naive per-tick
+// port would halve regen / double boost length — must convert):
+//     BOOST_MAX_MS      = 101 frames @60fps ≈ 1683ms (full charge / the gate)
+//     BOOST_DURATION_MS = 6   frames @60fps  = 100ms (boost length before depletion)
+//     regen             = 1:1 with real time (+1 frame-unit = +1000/60 ms per ms)
+// FLAGGED to supervisor (local ambiguities / online deviations):
+//   * DIAGONAL BOOST IS INCONSISTENT IN LOCAL: cardinal boost is 1000px/s but the
+//     diagonal per-axis is 601.04 => diagonal MAGNITUDE 601.04*sqrt2 ≈ 850px/s, not
+//     1000 (base movement, by contrast, is a consistent 160 both ways). We transcribe
+//     the local numbers VERBATIM (BOOST_SPEED=1000, BOOST_DIAG=601.04) rather than
+//     "fixing" the diagonal to 1000, to keep the exact local feel. Flag if you want
+//     it normalised to a consistent 1000.
+//   * Local boost applies ONLY to the WASD player (player2); the arrow player has
+//     no boost (it had the one mouse + the one dash). Online is SYMMETRIC (O6), so
+//     BOTH players get boost — same per-player budget, same numbers.
+//   * Boost is a HELD intent (local reads space.isDown every frame), so it rides in
+//     player_input as a boolean `boost` alongside up/down/left/right — NOT an edge
+//     event like fire/reload. The server owns the budget and decides if a held boost
+//     actually applies this tick.
+//   * The boosted move still runs through the SAME outer-bounds clamp (O4) and
+//     per-axis obstacle resolution (O5); player movement is now sub-stepped (<=
+//     PLAYER_SUBSTEP_PX per hop, < 2*PLAYER_HALF so no blocker can be skipped) so a
+//     33px/tick boost cannot tunnel a wall. At base speed the per-tick move is one
+//     sub-step, so base movement is byte-identical to the O4/O5 behaviour.
 
 const { BLOCKERS, BULLET_BLOCKERS, PLAYER_HALF } = require("./geometry");
 
@@ -109,6 +150,20 @@ const RELOAD_MS = Math.round((176 * 1000) / 60); // 176 frames @60fps ≈ 2933ms
 // body between tick boundaries.
 const BULLET_SUBSTEP_PX = 4;
 
+// --- Boost constants (O6b), transcribed from local (see header note) ----------
+const BOOST_SPEED = 1000; // px/s cardinal while boosting (local boost `x`)
+const BOOST_DIAG = 601.04; // px/s per-axis while boosting (local boost `xdiag`);
+// NB magnitude = 601.04*sqrt2 ≈ 850, NOT 1000 — a faithful local inconsistency.
+const BOOST_FPS = 60; // local framerate, used only to convert frames -> ms
+// Full charge = local boosttime cap of 101 frames; boost is gated on reaching it.
+const BOOST_MAX_MS = (101 * 1000) / BOOST_FPS; // ≈ 1683.33 ms to fully recharge
+// A boost lasts 6 local frames, then the budget is dumped to 0 (local temposla>5).
+const BOOST_DURATION_MS = (6 * 1000) / BOOST_FPS; // = 100 ms of burst per charge
+// Player movement sub-step cap. Kept < 2*PLAYER_HALF (22x / 36y) so a body-rect
+// can never skip a blocker between hops; and >= the max BASE per-tick move
+// (160*DT ≈ 5.33px) so base movement is a SINGLE hop == the original O4/O5 step.
+const PLAYER_SUBSTEP_PX = 8;
+
 // Default facing per slot so a player who never moves their mouse still has a
 // sane aim: slot 0 spawns on the left looking right (0 rad), slot 1 on the right
 // looking left (π). Screen space is y-down, so aim is atan2(dy, dx).
@@ -117,7 +172,7 @@ const DEFAULT_AIM = [0, Math.PI];
 // code -> { interval, tick } for every running match loop.
 const matches = new Map();
 
-const ZERO_INPUT = { up: false, down: false, left: false, right: false };
+const ZERO_INPUT = { up: false, down: false, left: false, right: false, boost: false };
 
 // Coerce whatever the client sent into exactly four booleans. Anything that is
 // not strictly boolean `true` reads as not-pressed, so garbage ("yes", 1, NaN,
@@ -126,7 +181,15 @@ const ZERO_INPUT = { up: false, down: false, left: false, right: false };
 function sanitizeInput(raw) {
   if (!raw || typeof raw !== "object") return { ...ZERO_INPUT };
   const b = (v) => v === true;
-  return { up: b(raw.up), down: b(raw.down), left: b(raw.left), right: b(raw.right) };
+  // `boost` is a HELD intent (local reads space.isDown), part of player_input.
+  // Anything not strictly boolean true (e.g. a stray `boost: 9999`) reads as off.
+  return {
+    up: b(raw.up),
+    down: b(raw.down),
+    left: b(raw.left),
+    right: b(raw.right),
+    boost: b(raw.boost),
+  };
 }
 
 function clamp(v, lo, hi) {
@@ -139,12 +202,43 @@ function round2(n) {
 
 // Resolve an input to a signed per-axis velocity. Opposing keys cancel; a true
 // diagonal uses the reduced per-axis speed so the resultant magnitude matches
-// the cardinal speed (as the local game does).
-function velocityFor(input) {
+// the cardinal speed (as the local game does). `speed`/`diag` default to the
+// base tuning; the sim passes BOOST_SPEED/BOOST_DIAG for a boosting player.
+function velocityFor(input, speed = SPEED, diag = DIAG) {
   const dx = (input.right ? 1 : 0) - (input.left ? 1 : 0);
   const dy = (input.down ? 1 : 0) - (input.up ? 1 : 0);
-  if (dx !== 0 && dy !== 0) return { vx: dx * DIAG, vy: dy * DIAG };
-  return { vx: dx * SPEED, vy: dy * SPEED };
+  if (dx !== 0 && dy !== 0) return { vx: dx * diag, vy: dy * diag };
+  return { vx: dx * speed, vy: dy * speed };
+}
+
+// Advance one player's boost budget for this tick and report whether the player
+// moves at boost speed this tick. Framerate-independent (ms), authoritative: the
+// client only sends the held `boost` intent; the server owns the budget.
+//
+// Mirrors local exactly: boost engages only when the budget is FULLY charged
+// (local `boosttime > 100`); while engaged it runs for BOOST_DURATION_MS then
+// dumps the whole budget to 0 (local temposla>5 -> boosttime=0); otherwise the
+// budget regenerates 1:1 with real time up to BOOST_MAX_MS.
+function applyBoostBudget(p, input) {
+  if (typeof p.boostCharge !== "number") p.boostCharge = 0;
+  if (typeof p.boostActiveMs !== "number") p.boostActiveMs = 0;
+  const wantBoost = !!input && input.boost === true;
+  if (wantBoost && p.boostCharge >= BOOST_MAX_MS) {
+    p.boostActiveMs += TICK_MS;
+    if (p.boostActiveMs >= BOOST_DURATION_MS) {
+      // Burst spent: empty the budget (local sets boosttime = 0). This tick still
+      // moved at boost speed; the next can't until the budget fully recharges.
+      p.boostCharge = 0;
+      p.boostActiveMs = 0;
+    }
+    return true;
+  }
+  // Not boosting: reset the active counter and regenerate toward a full charge.
+  p.boostActiveMs = 0;
+  if (p.boostCharge < BOOST_MAX_MS) {
+    p.boostCharge = Math.min(BOOST_MAX_MS, p.boostCharge + TICK_MS);
+  }
+  return false;
 }
 
 // Does the player body-rect centered at (cx, cy) overlap blocker b? Half-open
@@ -187,19 +281,37 @@ function step(room) {
   for (const id of room.sockets) {
     const p = room.players[id];
     if (!p || !p.sim) continue;
-    const { vx, vy } = velocityFor(p.input || ZERO_INPUT);
+    const input = p.input || ZERO_INPUT;
+    // Boost (O6b): decide (and age the budget) before picking the tick's speed.
+    const boosting = applyBoostBudget(p, input);
+    const { vx, vy } = boosting
+      ? velocityFor(input, BOOST_SPEED, BOOST_DIAG)
+      : velocityFor(input);
 
-    // X first, against the current Y; then Y against the resolved X. Doing them
-    // separately (not as a single diagonal move) lets a body slide along a wall
-    // instead of sticking when only one axis is blocked.
-    const wantX = clamp(p.sim.x + vx * DT, PLAYER_HALF.w, ARENA.width - PLAYER_HALF.w);
-    const nextX = resolveAxis("x", wantX, p.sim.y, vx);
+    // Sub-step the move so a fast (boosting) body can't tunnel a wall. The total
+    // per-tick displacement is split into hops of <= PLAYER_SUBSTEP_PX; at base
+    // speed that is a single hop, identical to the original O4/O5 resolution.
+    const dxTot = vx * DT;
+    const dyTot = vy * DT;
+    const dist = Math.hypot(dxTot, dyTot);
+    const steps = dist > 0 ? Math.max(1, Math.ceil(dist / PLAYER_SUBSTEP_PX)) : 1;
+    const sdx = dxTot / steps;
+    const sdy = dyTot / steps;
 
-    const wantY = clamp(p.sim.y + vy * DT, PLAYER_HALF.h, ARENA.height - PLAYER_HALF.h);
-    const nextY = resolveAxis("y", wantY, nextX, vy);
+    for (let i = 0; i < steps; i++) {
+      // X first, against the current Y; then Y against the resolved X. Doing them
+      // separately (not as a single diagonal move) lets a body slide along a wall
+      // instead of sticking when only one axis is blocked. `vx`/`vy` are passed to
+      // resolveAxis only for their SIGN, so the per-hop fraction is irrelevant.
+      const wantX = clamp(p.sim.x + sdx, PLAYER_HALF.w, ARENA.width - PLAYER_HALF.w);
+      const nextX = resolveAxis("x", wantX, p.sim.y, vx);
 
-    p.sim.x = nextX;
-    p.sim.y = nextY;
+      const wantY = clamp(p.sim.y + sdy, PLAYER_HALF.h, ARENA.height - PLAYER_HALF.h);
+      const nextY = resolveAxis("y", wantY, nextX, vy);
+
+      p.sim.x = nextX;
+      p.sim.y = nextY;
+    }
   }
 }
 
@@ -253,6 +365,10 @@ function respawnRound(room) {
     p.reloadRemainingMs = 0;
     p.pendingFire = false;
     p.pendingReload = false;
+    // Local resets boosttime = 0 on every respawn: start each round with an
+    // EMPTY boost budget (must recharge ~1.68s before the first dash).
+    p.boostCharge = 0;
+    p.boostActiveMs = 0;
   });
   room.combat.bullets = [];
 }
@@ -374,6 +490,9 @@ function snapshot(room, tick) {
         hp: p.hp,
         ammo: p.ammo,
         reloading: p.reloadRemainingMs > 0,
+        // Boost charge as a 0..1 fraction for the HUD (additive, slot-indexed,
+        // no socket id). 1 = full/ready to dash, 0 = just spent/recharging.
+        boost: round2((typeof p.boostCharge === "number" ? p.boostCharge : 0) / BOOST_MAX_MS),
       };
     }),
     bullets: c ? c.bullets.map((b) => ({ slot: b.ownerSlot, x: round2(b.x), y: round2(b.y) })) : [],
@@ -463,6 +582,9 @@ function startMatch(io, room) {
     p.reloadRemainingMs = 0;
     p.pendingFire = false;
     p.pendingReload = false;
+    // Boost budget (O6b): local `boosttime` starts at 0 -> empty at match start.
+    p.boostCharge = 0;
+    p.boostActiveMs = 0;
   });
 
   const entry = { interval: null, tick: 0 };
@@ -521,6 +643,7 @@ module.exports = {
   sanitizeInput,
   sanitizeAim,
   velocityFor,
+  applyBoostBudget,
   overlaps,
   resolveAxis,
   step,
@@ -547,4 +670,9 @@ module.exports = {
   BULLET_SPEED,
   BULLET_LIFE_MS,
   RELOAD_MS,
+  BOOST_SPEED,
+  BOOST_DIAG,
+  BOOST_MAX_MS,
+  BOOST_DURATION_MS,
+  PLAYER_SUBSTEP_PX,
 };
