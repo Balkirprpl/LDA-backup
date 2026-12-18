@@ -175,6 +175,9 @@ OnlineLobby.create = function () {
 OnlineLobby.doCreate = function () {
   if (this.mode === "creating" || this.mode === "joining") return;
   this.exitTyping();
+  // Own-slot is decided by the room lifecycle, NOT socket id: whoever runs
+  // create_room is slot 0 (host). Carried forward into char-select (O7c).
+  this.ownSlot = 0;
   this.mode = "creating";
   this.setButtonsEnabled(false);
   this.copyBtn.setVisible(false);
@@ -223,6 +226,8 @@ OnlineLobby.autoJoin = function (code) {
 };
 
 OnlineLobby.beginJoin = function (code) {
+  // Whoever runs join_room is slot 1 (guest). See doCreate for the slot-0 side.
+  this.ownSlot = 1;
   this.mode = "joining";
   this.myCode = code;
   this.setButtonsEnabled(false);
@@ -277,10 +282,15 @@ OnlineLobby.onRoomCreated = function (data) {
 OnlineLobby.onRoomReady = function (data) {
   this.clearReplyTimeout();
   var code = (data && data.code) || this.myCode;
-  // Advance BOTH members to char-select (O7c stub), carrying the room code.
-  // NOTE: data.players here is a count, not a slot list — O7c fetches the
+  // Advance BOTH members to char-select (O7c), carrying the room code, the
+  // live socket, and OUR OWN SLOT (0=host if we created, 1 if we joined).
+  // data.players here is a count, not a slot list — O7c fetches the
   // slot-indexed picks via character_selected, so we forward only the code.
-  this.scene.start("OnlineCharSelect", { code: code, socket: this.socket });
+  this.scene.start("OnlineCharSelect", {
+    code: code,
+    socket: this.socket,
+    ownSlot: typeof this.ownSlot === "number" ? this.ownSlot : 1,
+  });
 };
 
 OnlineLobby.onRoomError = function (data) {
@@ -394,44 +404,310 @@ function setButtonEnabled(btn, on) {
 }
 
 // -------------------------------------------------------------------------
-// Char-select stub (O7c fills this in). It only proves room_ready lands here
-// with the right code and that the live socket is carried across.
+// O7c — Character select + match settings.
+//
+// Reached from OnlineLobby on room_ready. Carries: the room code, the LIVE
+// socket, and OUR OWN SLOT (0=host, 1=guest) derived from the lobby lifecycle
+// (NOT socket id). Each player picks a skin (duplicates allowed), toggles
+// ready, and the host (slot 0) edits match settings; all cross-session state
+// is rendered BY SLOT from the server's broadcasts. both_ready -> match (O7d
+// stub). Pure logic in charselect-logic.js (window.CharSelectLogic).
 // -------------------------------------------------------------------------
+var CS = (typeof window !== "undefined" && window.CharSelectLogic) || null;
+
+// Map a roster character id to its big spritesheet (same assets as local).
+var CHAR_SPRITE = { player1: "player1big", player2: "player2big" };
+
 var OnlineCharSelect = new Phaser.Scene("OnlineCharSelect");
 
 OnlineCharSelect.init = function (data) {
   this.roomCode = (data && data.code) || "?????";
-  this.socket = data && data.socket; // live socket.io connection, for O7c
+  this.socket = data && data.socket; // live socket.io connection
+  this.ownSlot = data && typeof data.ownSlot === "number" ? data.ownSlot : 1;
+  this.amHost = CS ? CS.isHost(this.ownSlot) : this.ownSlot === 0;
+  this.settings = CS ? Object.assign({}, CS.DEFAULT_SETTINGS) : { targetScore: 5, timeLimitMs: 60000 };
+  this.slots = null; // latest per-slot display model
+};
+
+OnlineCharSelect.preload = function () {
+  // The online build is a separate Phaser app, so it must load the shared
+  // local sprite assets itself (read-only; frozen scenes untouched).
+  this.load.spritesheet("player1big", "assets/player1big.png", { frameWidth: 460, frameHeight: 620 });
+  this.load.spritesheet("player2big", "assets/player2big.png", { frameWidth: 460, frameHeight: 620 });
 };
 
 OnlineCharSelect.create = function () {
+  var scene = this;
   var W = this.scale.width;
   var H = this.scale.height;
   this.cameras.main.setBackgroundColor("#141020");
 
+  // Idle walk animations (mirror start.js; keyed per scene is fine).
+  if (!this.anims.exists("cs_player1")) {
+    this.anims.create({
+      key: "cs_player1",
+      frames: this.anims.generateFrameNumbers("player1big", { start: 0, end: 14 }),
+      frameRate: 6,
+      repeat: -1,
+    });
+  }
+  if (!this.anims.exists("cs_player2")) {
+    this.anims.create({
+      key: "cs_player2",
+      frames: this.anims.generateFrameNumbers("player2big", { start: 0, end: 14 }),
+      frameRate: 6,
+      repeat: -1,
+    });
+  }
+
+  // ---- header -----------------------------------------------------------
+  this.add.text(W / 2, 40, "Character Select", { fontFamily: FONT, fontSize: "36px", color: GOLD }).setOrigin(0.5);
   this.add
-    .text(W / 2, H / 2 - 60, "Character Select", {
-      fontFamily: FONT,
-      fontSize: "40px",
-      color: GOLD,
-    })
-    .setOrigin(0.5);
-  this.add
-    .text(W / 2, H / 2, "Room " + this.roomCode, {
-      fontFamily: "Consolas, monospace",
-      fontSize: "26px",
-      color: INK,
-    })
-    .setOrigin(0.5);
-  this.add
-    .text(W / 2, H / 2 + 48, "Both players connected \u2014 pick + settings coming in O7c", {
+    .text(W / 2, 78, "Room " + this.roomCode + "   \u2022   You are " + (this.amHost ? "Player 1 (host)" : "Player 2"), {
       fontFamily: FONT,
       fontSize: "15px",
       color: MUTED,
     })
     .setOrigin(0.5);
 
-  console.log("Reached char-select for room", this.roomCode);
+  // ---- two slot panels --------------------------------------------------
+  this.panels = [this.buildPanel(0, 270), this.buildPanel(1, 754)];
+
+  // ---- your pick controls ----------------------------------------------
+  this.add
+    .text(W / 2, 360, "Your skin:", { fontFamily: FONT, fontSize: "16px", color: INK })
+    .setOrigin(0.5);
+  this.pickP1 = makeButton(this, W / 2 - 90, 400, "Player 1", "#2c3e8c", "#3d55c0", function () {
+    scene.pickCharacter("player1");
+  });
+  this.pickP2 = makeButton(this, W / 2 + 90, 400, "Player 2", "#2c3e8c", "#3d55c0", function () {
+    scene.pickCharacter("player2");
+  });
+
+  // ---- ready toggle -----------------------------------------------------
+  this.readyBtn = makeButton(this, W / 2, 455, "Ready", OK, "#6ec071", function () {
+    scene.toggleReady();
+  });
+
+  // ---- match settings (host edits; guest sees read-only) ----------------
+  this.add.text(W / 2, 510, "Match settings", { fontFamily: FONT, fontSize: "15px", color: MUTED }).setOrigin(0.5);
+  this.scoreText = this.add
+    .text(W / 2, 540, "", { fontFamily: FONT, fontSize: "18px", color: INK })
+    .setOrigin(0.5);
+  this.timeText = this.add
+    .text(W / 2, 566, "", { fontFamily: FONT, fontSize: "18px", color: INK })
+    .setOrigin(0.5);
+
+  if (this.amHost) {
+    this.scoreDown = makeButton(this, W / 2 - 150, 540, "\u2013", ACCENT, ACCENT_HI, function () {
+      scene.changeScore(-1);
+    });
+    this.scoreUp = makeButton(this, W / 2 + 150, 540, "+", ACCENT, ACCENT_HI, function () {
+      scene.changeScore(1);
+    });
+    this.timeCycle = makeButton(this, W / 2 + 150, 566, "Change", ACCENT, ACCENT_HI, function () {
+      scene.changeTime();
+    });
+    [this.scoreDown, this.scoreUp, this.timeCycle].forEach(function (b) {
+      b.setScale(0.8);
+    });
+  } else {
+    this.add
+      .text(W / 2, 592, "Only the host can change match settings.", {
+        fontFamily: FONT,
+        fontSize: "12px",
+        color: MUTED,
+      })
+      .setOrigin(0.5);
+  }
+
+  // ---- status line ------------------------------------------------------
+  this.status = this.add
+    .text(W / 2, H - 20, "Pick a skin, then press Ready.", {
+      fontFamily: FONT,
+      fontSize: "14px",
+      color: MUTED,
+    })
+    .setOrigin(0.5);
+
+  // ---- live socket wiring ----------------------------------------------
+  this.wireSocket();
+
+  // ---- first render -----------------------------------------------------
+  this.renderSettings();
+  this.renderSlots(CS ? CS.toSlotDisplay({ players: [] }, this.ownSlot) : null);
+
+  console.log("O7c char-select: room", this.roomCode, "ownSlot", this.ownSlot, "host", this.amHost);
+};
+
+// Build one player's slot panel; returns its mutable display objects.
+OnlineCharSelect.buildPanel = function (slot, x) {
+  var isYou = slot === this.ownSlot;
+  var border = this.add.rectangle(x, 230, 260, 300, 0x000000, 0).setStrokeStyle(2, isYou ? 0xe8c268 : 0x45405a);
+  var title = this.add
+    .text(x, 108, "Player " + (slot + 1) + (slot === 0 ? " (host)" : "") + (isYou ? "  \u2014 YOU" : ""), {
+      fontFamily: FONT,
+      fontSize: "16px",
+      color: isYou ? GOLD : INK,
+    })
+    .setOrigin(0.5);
+  var sprite = this.add.sprite(x, 235, "player1big").setScale(0.38).setVisible(false);
+  if (slot === 1) sprite.setFlipX(true);
+  var waiting = this.add
+    .text(x, 235, "waiting\u2026", { fontFamily: FONT, fontSize: "16px", color: MUTED })
+    .setOrigin(0.5);
+  var ready = this.add
+    .text(x, 392, "", { fontFamily: FONT, fontSize: "15px", color: MUTED })
+    .setOrigin(0.5);
+  return { slot: slot, border: border, title: title, sprite: sprite, waiting: waiting, ready: ready };
+};
+
+// --- local actions --------------------------------------------------------
+
+OnlineCharSelect.pickCharacter = function (id) {
+  if (!this.socket) return;
+  this.socket.emit("select_character", { id: id });
+};
+
+OnlineCharSelect.toggleReady = function () {
+  if (!this.socket) return;
+  var me = this.slots ? this.slots[this.ownSlot] : null;
+  if (!me || !me.character) {
+    this.setStatus("Pick a skin before you ready up.", BAD);
+    return;
+  }
+  var next = !(me && me.ready);
+  this.socket.emit("player_ready", { ready: next });
+};
+
+OnlineCharSelect.changeScore = function (dir) {
+  if (!this.amHost || !this.socket) return;
+  var next = CS ? CS.stepScore(this.settings.targetScore, dir) : this.settings.targetScore;
+  this.socket.emit("set_settings", { targetScore: next });
+};
+
+OnlineCharSelect.changeTime = function () {
+  if (!this.amHost || !this.socket) return;
+  var next = CS ? CS.cycleTime(this.settings.timeLimitMs) : this.settings.timeLimitMs;
+  this.socket.emit("set_settings", { timeLimitMs: next });
+};
+
+// --- server events --------------------------------------------------------
+
+OnlineCharSelect.wireSocket = function () {
+  var scene = this;
+  var s = this.socket;
+  if (!s) {
+    this.setStatus("Lost the connection. Go back and rejoin.", BAD);
+    return;
+  }
+  s.on("character_selected", function (data) {
+    var slots = CS ? CS.toSlotDisplay(data, scene.ownSlot) : null;
+    scene.renderSlots(slots);
+  });
+  s.on("settings_updated", function (data) {
+    if (data && data.settings) {
+      scene.settings = data.settings;
+      scene.renderSettings();
+    }
+  });
+  s.on("both_ready", function (data) {
+    // Both players locked in — carry everything into the match scene (O7d).
+    scene.scene.start("OnlineMatch", {
+      code: (data && data.code) || scene.roomCode,
+      players: (data && data.players) || scene.slots,
+      settings: (data && data.settings) || scene.settings,
+      socket: scene.socket,
+      ownSlot: scene.ownSlot,
+    });
+  });
+  s.on("room_error", function (data) {
+    var reason = data && data.reason;
+    var msg = (typeof window !== "undefined" && window.LobbyLogic)
+      ? window.LobbyLogic.roomErrorMessage(reason)
+      : "Something went wrong.";
+    scene.setStatus(msg, BAD);
+  });
+  s.on("player_left", function () {
+    scene.setStatus("The other player left the room.", BAD);
+  });
+};
+
+// --- rendering ------------------------------------------------------------
+
+OnlineCharSelect.renderSlots = function (slots) {
+  if (!slots) return;
+  this.slots = slots;
+  for (var i = 0; i < this.panels.length; i++) {
+    var p = this.panels[i];
+    var st = slots[i];
+    if (st.present && st.character) {
+      var key = CHAR_SPRITE[st.character] || "player1big";
+      p.sprite.setTexture(key, 0).setVisible(true);
+      p.sprite.play(st.character === "player2" ? "cs_player2" : "cs_player1", true);
+      p.waiting.setVisible(false);
+    } else if (st.present) {
+      p.sprite.setVisible(false);
+      p.waiting.setText("choosing\u2026").setVisible(true);
+    } else {
+      p.sprite.setVisible(false);
+      p.waiting.setText("waiting\u2026").setVisible(true);
+    }
+    p.ready.setText(st.ready ? "\u2714 READY" : st.present ? "not ready" : "");
+    p.ready.setColor(st.ready ? OK : MUTED);
+  }
+
+  // Reflect my own ready state on the toggle button + status.
+  var me = slots[this.ownSlot];
+  if (this.readyBtn) this.readyBtn.setText(me && me.ready ? "Cancel ready" : "Ready");
+  if (CS && CS.bothReady(slots)) {
+    this.setStatus("Both ready \u2014 starting match\u2026", OK);
+  } else if (me && me.ready) {
+    this.setStatus("Ready. Waiting for the other player\u2026", INK);
+  } else {
+    this.setStatus("Pick a skin, then press Ready.", MUTED);
+  }
+};
+
+OnlineCharSelect.renderSettings = function () {
+  var scoreLabel = this.amHost ? "Target score:  " : "Target score: ";
+  this.scoreText.setText(scoreLabel + this.settings.targetScore);
+  this.timeText.setText("Time limit: " + (CS ? CS.formatTime(this.settings.timeLimitMs) : this.settings.timeLimitMs + "ms"));
+};
+
+OnlineCharSelect.setStatus = function (text, color) {
+  if (!this.status) return;
+  this.status.setText(text || "");
+  if (color) this.status.setColor(color);
+};
+
+// -------------------------------------------------------------------------
+// O7d match stub — O7d fills this in. Proves both_ready lands here with the
+// slot list, settings, own-slot and live socket intact.
+// -------------------------------------------------------------------------
+var OnlineMatch = new Phaser.Scene("OnlineMatch");
+
+OnlineMatch.init = function (data) {
+  this.roomCode = (data && data.code) || "?????";
+  this.players = data && data.players;
+  this.settings = data && data.settings;
+  this.socket = data && data.socket;
+  this.ownSlot = data && typeof data.ownSlot === "number" ? data.ownSlot : 1;
+};
+
+OnlineMatch.create = function () {
+  var W = this.scale.width;
+  var H = this.scale.height;
+  this.cameras.main.setBackgroundColor("#0d0a14");
+  this.add.text(W / 2, H / 2 - 30, "Match starting\u2026", { fontFamily: FONT, fontSize: "32px", color: GOLD }).setOrigin(0.5);
+  this.add
+    .text(W / 2, H / 2 + 20, "Room " + this.roomCode + " \u2014 arena + play coming in O7d", {
+      fontFamily: FONT,
+      fontSize: "15px",
+      color: MUTED,
+    })
+    .setOrigin(0.5);
+  console.log("O7d match stub reached:", this.roomCode, "ownSlot", this.ownSlot, "settings", this.settings);
 };
 
 // -------------------------------------------------------------------------
@@ -445,7 +721,7 @@ var config = {
     parent: "main",
     autoCenter: Phaser.Scale.CENTER_BOTH,
   },
-  scene: [OnlineLobby, OnlineCharSelect],
+  scene: [OnlineLobby, OnlineCharSelect, OnlineMatch],
 };
 
 new Phaser.Game(config);
