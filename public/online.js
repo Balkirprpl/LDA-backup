@@ -704,6 +704,29 @@ OnlineCharSelect.setStatus = function (text, color) {
 // is the expected state here.
 // -------------------------------------------------------------------------
 var IL = (typeof window !== "undefined" && window.InterpLogic) || null;
+// O7e — pure local-input mapping (key/mouse -> server event payloads).
+var IN = (typeof window !== "undefined" && window.InputLogic) || null;
+
+// --- O7e emit cadences (FLAGGED to supervisor) ----------------------------
+// All sends are fire-and-forget; the server is authoritative, buffers the
+// latest input per 30Hz tick (last-write-wins) and gates ammo/reload/1-bullet-
+// per-tick itself, so none of these need client-side rate LIMITING — the rates
+// below only keep the server's input buffer fresh without flooding the socket.
+//   * player_input: sent IMMEDIATELY on any change (send-on-change), plus a
+//     ~20Hz heartbeat WHILE any direction/boost is held (so a dropped packet
+//     can't strand a held key); silent when fully idle (the release is itself a
+//     change that gets sent once).
+var INPUT_HEARTBEAT_MS = 50; // ~20Hz resend while an intent is held
+//   * player_aim: throttled to ~30Hz (one per server tick — no point sending
+//     faster than the server reads). Recomputed every frame from the last mouse
+//     position + the OWN sprite's CURRENT interpolated position, so aim tracks
+//     even while only the player (not the mouse) moves.
+var AIM_MIN_INTERVAL_MS = 33; // ~30Hz aim throttle
+//   * player_fire: emitted on each mouse-down (per-click), then repeated every
+//     ~90ms while the button is HELD (held-repeat, ~11Hz) so holding empties the
+//     clip at a sane pace; the server's ammo + reload + 1/tick gate is the real
+//     limiter.
+var FIRE_REPEAT_MS = 90; // held-repeat interval while the mouse is down
 
 // Client-side mirrors of server constants (server/sim.js). The server stays
 // authoritative; these only seed the zero-connection idle shell + HUD maxima.
@@ -754,6 +777,17 @@ OnlineMatch.init = function (data) {
   // receive time, same clock renderTime reads). Kept small by pruneBuffer.
   this.snapBuffer = [];
   this._lastPos = [null, null]; // for walk/idle anim detection, by slot
+
+  // O7e input state (send-only; the authoritative result comes back in the next
+  // snapshot — NO client prediction). All reset here so a rematch (O7f scene
+  // restart) starts clean.
+  this._lastInputPayload = null; // last player_input we emitted (for send-on-change)
+  this._lastInputSentAt = 0; // clock() of the last player_input emit
+  this._pointer = { x: 0, y: 0 }; // last pointer position in WORLD coords
+  this._haveAim = false; // becomes true after the first real mouse interaction
+  this._lastAimSentAt = 0; // clock() of the last player_aim emit
+  this._firing = false; // is the fire button currently held?
+  this._lastFireAt = 0; // clock() of the last player_fire emit (for held-repeat)
 };
 
 // Monotonic client clock in ms. performance.now() when available (immune to
@@ -798,6 +832,7 @@ OnlineMatch.create = function () {
   this.buildAnims();
   this.buildActors();
   this.buildHud();
+  this.attachInput(); // O7e: capture local keys/mouse -> server input events
 
   // Live snapshot stream (render-only; input is O7e). The scene renders fine
   // with NO socket at all — the static shell draws idle sprites at the spawns.
@@ -1008,6 +1043,110 @@ OnlineMatch.update = function () {
     if (!frame.players || frame.players.length === 0) frame = this.idleFrame();
   }
   this.renderFrame(frame);
+
+  // O7e: AFTER rendering (so aim reads the own sprite's just-placed position),
+  // push this frame's local input to the server. Render stays snapshot-only;
+  // this only SENDS — the authoritative result arrives in the next snapshot.
+  this.emitInputs();
+};
+
+// ---- O7e input capture ----------------------------------------------------
+
+// Bind local keyboard + mouse to the server's input contract. Pure mapping
+// decisions live in InputLogic (input-logic.js); this is only Phaser glue:
+// read live key objects / the pointer and call the module. Attaching is safe
+// with no socket (the emits are guarded) so the offline shell still works.
+OnlineMatch.attachInput = function () {
+  var scene = this;
+  var kb = this.input.keyboard;
+
+  // Movement keys: WASD + arrow keys both drive the same directions; Space is
+  // the held BOOST intent (O6b). createCursorKeys() gives up/down/left/right
+  // (+ .space); the WASD + a dedicated SPACE key are added alongside.
+  this._cursors = kb.createCursorKeys();
+  this._wasd = kb.addKeys({ W: "W", A: "A", S: "S", D: "D" });
+  this._space = kb.addKey(Phaser.Input.Keyboard.KeyCodes.SPACE);
+
+  // Reload is a keyboard EDGE action. Route every keydown through the pure
+  // classifier so the key choice (ENTER, mirroring local main.js) lives in the
+  // module; fire once per press.
+  kb.on("keydown", function (ev) {
+    if (!scene.socket || !IN) return;
+    if (IN.classifyKey(ev.key) === "reload") scene.socket.emit("player_reload");
+  });
+
+  // Mouse: track the pointer in WORLD coords (same space as the sprites, so the
+  // aim angle equals the server's screen-space atan2 under Scale.FIT's uniform
+  // scale — see input-logic.js aimAngle). Record on move AND on down.
+  function trackPointer(pointer) {
+    scene._pointer.x = pointer.worldX;
+    scene._pointer.y = pointer.worldY;
+    scene._haveAim = true;
+  }
+  this.input.on("pointermove", trackPointer);
+  this.input.on("pointerdown", function (pointer) {
+    trackPointer(pointer);
+    // Per-click fire: emit immediately, then held-repeat kicks in from update().
+    scene._firing = true;
+    scene._lastFireAt = scene.clock();
+    if (scene.socket) scene.socket.emit("player_fire");
+  });
+  this.input.on("pointerup", function () {
+    scene._firing = false;
+  });
+};
+
+// Read the live key objects into the plain map InputLogic.movementPayload wants.
+OnlineMatch.readKeys = function () {
+  var c = this._cursors || {};
+  var w = this._wasd || {};
+  function down(k) {
+    return !!(k && k.isDown);
+  }
+  return {
+    w: down(w.W),
+    a: down(w.A),
+    s: down(w.S),
+    d: down(w.D),
+    up: down(c.up),
+    down: down(c.down),
+    left: down(c.left),
+    right: down(c.right),
+    space: down(this._space) || down(c.space),
+  };
+};
+
+// Emit this frame's local input to the server, per the FLAGGED cadences above.
+// Send-only: no local movement/combat is simulated from these.
+OnlineMatch.emitInputs = function () {
+  if (!this.socket || !IN) return;
+  var now = this.clock();
+
+  // --- movement + boost: send-on-change, plus a heartbeat while intent held ---
+  var payload = IN.movementPayload(this.readKeys());
+  var changed = !IN.payloadsEqual(payload, this._lastInputPayload);
+  var active = IN.hasIntent(payload);
+  if (changed || (active && now - this._lastInputSentAt >= INPUT_HEARTBEAT_MS)) {
+    this.socket.emit("player_input", payload);
+    this._lastInputPayload = payload;
+    this._lastInputSentAt = now;
+  }
+
+  // --- aim: throttled ~30Hz, relative to the OWN sprite's current position ----
+  if (this._haveAim && now - this._lastAimSentAt >= AIM_MIN_INTERVAL_MS) {
+    var own = this.pSprites[this.ownSlot];
+    if (own) {
+      var a = IN.aimAngle(this._pointer.x, this._pointer.y, own.x, own.y);
+      this.socket.emit("player_aim", { a: a });
+      this._lastAimSentAt = now;
+    }
+  }
+
+  // --- fire: held-repeat (the per-click emit happens on pointerdown) ----------
+  if (this._firing && now - this._lastFireAt >= FIRE_REPEAT_MS) {
+    this.socket.emit("player_fire");
+    this._lastFireAt = now;
+  }
 };
 
 // Render one frame (interpolated or idle) — purely from the frame data.
