@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="pt">
+
+<head>
+    <title>Lendas da Arena — Online</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <!--
+      O7a — online lobby entry (STUB).
+      Boots the online Phaser app (separate from the frozen local game) with a
+      single placeholder lobby scene. It opens NO socket connection yet: O7b
+      adds ./socket.io/socket.io.js and the create/join-room wiring here.
+    -->
+    <style>
+        html, body { height: 100%; margin: 0; background: #0d0a14; }
+        #main { width: 100%; height: 100%; }
+    </style>
+</head>
+
+<body>
+    <div id="main"></div>
+    <script src="//cdn.jsdelivr.net/npm/phaser@3.19.0/dist/phaser.min.js"></script>
+    <script type="module" src="online.js"></script>
+</body>
+
+</html>

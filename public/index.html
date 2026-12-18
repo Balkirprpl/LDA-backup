@@ -4,13 +4,119 @@
 <head>
     <title>Lendas da Arena</title>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <!--
+      O7a — root entry/chooser (Online vs Local).
+      This page is the application root. It is intentionally static: it loads
+      NO socket.io client and opens NO connection. "Local" routes to the
+      existing, unchanged hotseat game (local.html -> the frozen index.js);
+      "Online" routes to the online lobby (online.html, a stub until O7b).
+    -->
+    <style>
+        :root {
+            --ink: #f4ead6;
+            --gold: #e8c268;
+            --accent: #c0392b;
+        }
+        * { box-sizing: border-box; }
+        html, body { height: 100%; margin: 0; }
+        body {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-family: "Trebuchet MS", "Segoe UI", Arial, sans-serif;
+            color: var(--ink);
+            background:
+                radial-gradient(ellipse at 50% -10%, #3a2f4a 0%, #1a1526 55%, #0d0a14 100%);
+            background-color: #0d0a14;
+            text-align: center;
+            user-select: none;
+        }
+        .menu {
+            padding: 2.5rem 2rem;
+            width: min(92vw, 480px);
+        }
+        .title {
+            margin: 0 0 0.25rem;
+            font-size: clamp(2.2rem, 7vw, 3.4rem);
+            letter-spacing: 0.04em;
+            color: var(--gold);
+            text-shadow: 0 2px 0 #000, 0 0 24px rgba(232, 194, 104, 0.35);
+        }
+        .subtitle {
+            margin: 0 0 2.25rem;
+            font-size: 1rem;
+            opacity: 0.75;
+            letter-spacing: 0.18em;
+            text-transform: uppercase;
+        }
+        .choices {
+            display: flex;
+            flex-direction: column;
+            gap: 1rem;
+        }
+        .choice {
+            display: block;
+            width: 100%;
+            padding: 1.1rem 1.25rem;
+            font-size: 1.35rem;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            color: var(--ink);
+            background: rgba(255, 255, 255, 0.06);
+            border: 2px solid rgba(232, 194, 104, 0.55);
+            border-radius: 12px;
+            cursor: pointer;
+            transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+        }
+        .choice:hover,
+        .choice:focus-visible {
+            background: rgba(232, 194, 104, 0.16);
+            border-color: var(--gold);
+            outline: none;
+            transform: translateY(-2px);
+        }
+        .choice:active { transform: translateY(0); }
+        .choice small {
+            display: block;
+            margin-top: 0.35rem;
+            font-size: 0.8rem;
+            font-weight: 400;
+            letter-spacing: 0.04em;
+            opacity: 0.7;
+        }
+        .choice--online { border-color: rgba(192, 57, 43, 0.75); }
+        .choice--online:hover,
+        .choice--online:focus-visible {
+            background: rgba(192, 57, 43, 0.18);
+            border-color: var(--accent);
+        }
+        .hint {
+            margin-top: 1.75rem;
+            font-size: 0.8rem;
+            opacity: 0.55;
+            letter-spacing: 0.06em;
+        }
+    </style>
 </head>
 
 <body>
-    <div id="main"></div>
-    <script src="//cdn.jsdelivr.net/npm/phaser@3.19.0/dist/phaser.min.js"></script>
-    <script src="./socket.io/socket.io.js"></script>
-    <script type="module" src="index.js"></script>
+    <main class="menu">
+        <h1 class="title">Lendas da Arena</h1>
+        <p class="subtitle">Choose your arena</p>
+        <nav class="choices">
+            <button type="button" class="choice choice--online" data-route="online.html" autofocus>
+                Online
+                <small>Play over the network vs another player</small>
+            </button>
+            <button type="button" class="choice choice--local" data-route="local.html">
+                Local
+                <small>Hotseat on this computer</small>
+            </button>
+        </nav>
+        <p class="hint">Use ↑ / ↓ and Enter, or click.</p>
+    </main>
+    <script src="arena.js"></script>
 </body>
 
 </html>
