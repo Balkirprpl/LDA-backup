@@ -4,6 +4,7 @@
   "description": "Lendas da Arena",
   "main": "server.js",
   "scripts": {
+    "start": "node server.js",
     "prod": "node server.js",
     "dev": "PORT=3001 node server.js"
   },
