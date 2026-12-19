@@ -275,6 +275,9 @@ OnlineLobby.onRoomCreated = function (data) {
   }
   this.mode = "created";
   this.myCode = code;
+  // O8: prefer the server's own-slot echo (`you`) over the create=0 derivation
+  // set in doCreate; fall back to it when an older server omits `you`.
+  this.ownSlot = L ? L.resolveOwnSlot(data.you, this.ownSlot) : this.ownSlot;
   this.setButtonsEnabled(true);
   var link = L
     ? L.shareableLink(window.location.origin, window.location.pathname, code)
@@ -289,14 +292,21 @@ OnlineLobby.onRoomCreated = function (data) {
 OnlineLobby.onRoomReady = function (data) {
   this.clearReplyTimeout();
   var code = (data && data.code) || this.myCode;
+  // O8: the server now echoes THIS socket its OWN slot as `you` (host 0,
+  // guest 1), emitted per-socket. PREFER that authoritative value over the
+  // create=0/join=1 derivation carried from doCreate/beginJoin; fall back to
+  // the derivation only when `you` is absent (older server / back-compat).
+  var derived = typeof this.ownSlot === "number" ? this.ownSlot : 1;
+  var ownSlot = L ? L.resolveOwnSlot(data && data.you, derived) : derived;
+  this.ownSlot = ownSlot;
   // Advance BOTH members to char-select (O7c), carrying the room code, the
-  // live socket, and OUR OWN SLOT (0=host if we created, 1 if we joined).
-  // data.players here is a count, not a slot list — O7c fetches the
-  // slot-indexed picks via character_selected, so we forward only the code.
+  // live socket, and OUR OWN SLOT. data.players here is a count, not a slot
+  // list — O7c fetches the slot-indexed picks via character_selected, so we
+  // forward only the code.
   this.scene.start("OnlineCharSelect", {
     code: code,
     socket: this.socket,
-    ownSlot: typeof this.ownSlot === "number" ? this.ownSlot : 1,
+    ownSlot: ownSlot,
   });
 };
 

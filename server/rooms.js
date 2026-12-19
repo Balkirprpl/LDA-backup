@@ -179,6 +179,16 @@ class RoomManager {
   }
 }
 
+// O8 own-slot hardening — PURE, headless-testable. Given a room's slot-ordered
+// socket ids and a recipient socket id, return the integer slot (0 = host) that
+// recipient occupies, or -1 if it is not a member. The server echoes this to
+// each socket as the `you` field so the client never has to DERIVE its own slot
+// from the create=0 / join=1 lifecycle (which would drift if slots ever
+// reorder). Factored out so it can be unit-tested without a live io/socket.
+function ownSlotOf(sockets, socketId) {
+  return Array.isArray(sockets) ? sockets.indexOf(socketId) : -1;
+}
+
 // Emit both_ready to the whole room once both players have picked a character
 // and confirmed ready, then kick off the authoritative sim loop (O4).
 //
@@ -212,7 +222,14 @@ function registerRoomHandlers(io, socket, manager) {
     }
     room.add(socket.id);
     socket.join(room.code);
-    socket.emit("room_created", { code: room.code, players: room.count });
+    // O8: echo the creator's OWN slot (`you`, always 0 for the host) so the
+    // client prefers the authoritative value over its create=0 derivation.
+    // Additive — code/players unchanged for back-compat.
+    socket.emit("room_created", {
+      code: room.code,
+      players: room.count,
+      you: ownSlotOf(room.sockets, socket.id),
+    });
   });
 
   // join_room {code}: validate (exists? in progress? full?) then join; on
@@ -239,7 +256,17 @@ function registerRoomHandlers(io, socket, manager) {
     }
     room.add(socket.id);
     socket.join(code);
-    io.to(code).emit("room_ready", { code, players: room.count });
+    // O8: emit room_ready PER-SOCKET so each member learns its OWN slot via
+    // `you` (host you:0, guest you:1) rather than deriving it. Payload is
+    // otherwise unchanged (code/players), so a client that ignores `you` and
+    // falls back to the create=0/join=1 derivation still works (back-compat).
+    for (const id of room.sockets) {
+      io.to(id).emit("room_ready", {
+        code,
+        players: room.count,
+        you: ownSlotOf(room.sockets, id),
+      });
+    }
   });
 
   // select_character {id}: store the per-player pick. Duplicates allowed (both
@@ -446,6 +473,7 @@ module.exports = {
   Room,
   RoomManager,
   registerRoomHandlers,
+  ownSlotOf,
   MAX_PLAYERS,
   CODE_LEN,
   ROSTER,

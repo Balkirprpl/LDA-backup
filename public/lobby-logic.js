@@ -96,10 +96,31 @@
     return base + "?room=" + encodeURIComponent(String(code || ""));
   }
 
+  // resolveOwnSlot(serverYou, derivedSlot) -> the socket's OWN slot (0 = host).
+  //
+  // O8 own-slot hardening. The server now echoes each socket its own slot as a
+  // `you` field (on room_created / room_ready); this PREFERS that authoritative
+  // value whenever it is a valid slot (a non-negative integer), and only falls
+  // back to the lifecycle-DERIVED slot (create=0 / join=1) when the server did
+  // not send one — so an older server, or a payload without `you`, still works.
+  // Pure (no socket/DOM) so it is headless-testable.
+  function resolveOwnSlot(serverYou, derivedSlot) {
+    if (
+      typeof serverYou === "number" &&
+      isFinite(serverYou) &&
+      Math.floor(serverYou) === serverYou &&
+      serverYou >= 0
+    ) {
+      return serverYou;
+    }
+    return derivedSlot;
+  }
+
   return {
     parseRoomCode: parseRoomCode,
     roomErrorMessage: roomErrorMessage,
     shareableLink: shareableLink,
+    resolveOwnSlot: resolveOwnSlot,
     // Exposed for tests / UI that want the raw map or the known reason set.
     ERROR_MESSAGES: MESSAGES,
   };
