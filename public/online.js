@@ -1086,8 +1086,13 @@ OnlineMatch.buildHudPanel = function (slot) {
     .setOrigin(left ? 0 : 1, 0)
     .setStrokeStyle(1, isYou ? 0xe8c268 : 0x45405a)
     .setDepth(depth);
+  // F8: name the SEAT (Host/Guest), never "Player N" — "Player 1/2" are the
+  // roster SKIN ids (player1 = Mage, player2 = Melee), so a bare "Player N" here
+  // collides with the char-select skin picker (same confusion F7 fixed). The
+  // sprite already shows which skin this seat chose; the label disambiguates the
+  // seats (both players may pick the same skin). Via the F7 seatLabel helper.
   var name = this.add
-    .text(x, 78, "Player " + (slot + 1) + (isYou ? "  \u2014 YOU" : ""), {
+    .text(x, 78, CS ? CS.seatLabel(slot, this.ownSlot) : (slot === 0 ? "Host" : "Guest") + (isYou ? "  \u2014 YOU" : ""), {
       fontFamily: FONT,
       fontSize: "14px",
       color: isYou ? GOLD : INK,
@@ -1576,9 +1581,18 @@ OnlineGameOver.init = function (data) {
   // F6: have WE accepted a rematch and are now waiting on the other player? Until
   // the server confirms BOTH accepted (rematch_ready) we stay on this screen.
   this.waiting = false;
+  // F8: the chosen skin per slot, so the final-score rows can read "Host
+  // (Player 1 · Mage)" etc. — seats named Host/Guest (never a bare "Player N"
+  // that collides with the skin picker), qualified by the picked skin.
+  var players = this.players;
+  var chars = [0, 1].map(function (slot) {
+    var entry = players && players[slot];
+    return entry && typeof entry.character === "string" ? entry.character : null;
+  });
+  this.characters = chars;
   // The render-ready, own-slot-framed result model (win/lose/tie + score lines).
   this.model = GO
-    ? GO.resultModel(this.matchOver, this.ownSlot)
+    ? GO.resultModel(this.matchOver, this.ownSlot, chars)
     : { outcome: "tie", headline: "MATCH OVER", subline: "", scores: [0, 0], scoreLines: [] };
 };
 

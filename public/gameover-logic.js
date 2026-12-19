@@ -36,6 +36,45 @@
   // Headlines by outcome. Kept here (not in the scene) so copy is tested.
   var HEADLINE = { win: "VICTORY", lose: "DEFEAT", tie: "DRAW" };
 
+  // F8 — reuse the F7 seat/skin label helpers (charselect-logic.js) so the
+  // win/lose/draw screen names players by SEAT (Host/Guest), never by a bare
+  // "Player N" that collides with the roster skin ids (player1 = Mage, player2
+  // = Melee). THE BUG (same family as F7): the gameover score lines used to read
+  // "Player 1 (host)" / "Player 2", which look like the skin-pick labels, so a
+  // match where someone picked the "other" skin read as a swap. Fix: Host/Guest
+  // seats, optionally qualified by the chosen skin. Resolved lazily so both the
+  // browser (charselect-logic.js is loaded earlier) and Node (require) work; a
+  // small fallback keeps a missing module from blanking the screen.
+  var CS =
+    (typeof require === "function"
+      ? (function () {
+          try {
+            return require("./charselect-logic.js");
+          } catch (e) {
+            return null;
+          }
+        })()
+      : null) ||
+    (typeof window !== "undefined" ? window.CharSelectLogic : null) ||
+    null;
+  var SEAT_FALLBACK = ["Host", "Guest"];
+  function seatName(slot) {
+    return CS && CS.seatName ? CS.seatName(slot) : SEAT_FALLBACK[slot] || "Seat " + (slot + 1);
+  }
+  function skinLabel(id) {
+    return CS && CS.skinLabel ? CS.skinLabel(id) : id;
+  }
+  // scoreLineLabel(slot, ownSlot, character) -> the FINAL-SCORE row label: the
+  // SEAT (Host/Guest), optionally qualified by the chosen skin in parens, with a
+  // YOU tag on our own row. Deliberately never a bare "Player N" seat label, so
+  // it can never again collide with the skin picker (the F7/F8 collision fix).
+  function scoreLineLabel(slot, ownSlot, character) {
+    var base = seatName(slot);
+    if (character) base += " (" + skinLabel(character) + ")";
+    if (slot === ownSlot) base += " \u2014 YOU";
+    return base;
+  }
+
   // Coerce the server's scores array into a fixed-length numeric array by slot.
   // Missing / non-numeric entries read as 0 so a malformed payload still renders
   // a sane 0-0 rather than throwing or showing "undefined".
@@ -88,9 +127,10 @@
   //   }
   // Tolerant of missing/garbage payloads: no field is ever undefined, the tie
   // case is explicit, and a null winner never throws.
-  function resultModel(matchOver, ownSlot) {
+  function resultModel(matchOver, ownSlot, characters) {
     var mo = matchOver && typeof matchOver === "object" ? matchOver : {};
     var own = typeof ownSlot === "number" && isFinite(ownSlot) ? ownSlot : 0;
+    var chars = Array.isArray(characters) ? characters : [];
     var winnerSlot =
       mo.winner === null || mo.winner === undefined
         ? null
@@ -112,7 +152,7 @@
         score: scores[s],
         isYou: isYou,
         isWinner: isWinner,
-        label: "Player " + (s + 1) + (s === 0 ? " (host)" : "") + (isYou ? " (you)" : ""),
+        label: scoreLineLabel(s, own, typeof chars[s] === "string" ? chars[s] : null),
       });
     }
 
@@ -169,6 +209,9 @@
     normalizeScores: normalizeScores,
     outcomeFor: outcomeFor,
     subline: subline,
+    seatName: seatName,
+    skinLabel: skinLabel,
+    scoreLineLabel: scoreLineLabel,
     resultModel: resultModel,
     isValidRematchContext: isValidRematchContext,
     rematchTarget: rematchTarget,
