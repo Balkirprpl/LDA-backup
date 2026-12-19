@@ -1087,9 +1087,33 @@ OnlineMatch.buildArena = function () {
   });
 };
 
+// F14 — map a roster character to its "dude" spritesheet art by ROLE, never by a
+// bare "player2" frame index. The sheet's frames are 0-3 = "carinha" (the GREEN
+// warrior = MELEE art) and 10-13 = "mago" (the PURPLE MAGE art) — see the frozen
+// local main.js anim defs ("//player1 carinha" -> walk 0-3, "//player 2 mago" ->
+// walk2 10-13). The ONLINE roster is player1 = MAGE, player2 = MELEE, and
+// char-select shows the matching big art (player1big = purple mage, player2big =
+// green warrior). The pre-F14 match keyed the mago frames (10-13) to "player2"
+// and the carinha frames (0-3) to everything else, so EVERY player loaded the
+// OPPOSITE sprite (pick Mage -> load the green melee warrior). Keying on role
+// fixes it and keeps the mage default (null/unknown -> mago frames), matching
+// the server's roleOf(). CL may be null (offline shell) -> fall back to the id.
+function matchIsMeleeChar(character) {
+  return CL ? CL.isMelee(character) : (character === "player2" || character === "player2big");
+}
+// Walk anim key + idle frame for a character's role: MAGE -> mago (m_walk2 /
+// frame 10), MELEE -> carinha (m_walk / frame 0).
+function matchWalkKey(character) {
+  return matchIsMeleeChar(character) ? "m_walk" : "m_walk2";
+}
+function matchIdleFrame(character) {
+  return matchIsMeleeChar(character) ? 0 : 10;
+}
+
 OnlineMatch.buildAnims = function () {
-  // dude sheet: player1 walk 0-3, player2 walk2 10-13 (local main.js). Keyed
-  // per scene with exists-guards so a scene restart (rematch, O7f) is safe.
+  // dude sheet art: m_walk = carinha 0-3 (GREEN melee), m_walk2 = mago 10-13
+  // (PURPLE mage) — see matchWalkKey/matchIdleFrame for the role mapping (F14).
+  // Keyed per scene with exists-guards so a scene restart (rematch, O7f) is safe.
   var defs = [
     ["m_walk", "dude", 0, 3, 10, -1],
     ["m_walk2", "dude", 10, 13, 10, -1],
@@ -1119,7 +1143,7 @@ OnlineMatch.buildActors = function () {
     // overlay, depths 0..2), matching the frozen local game's display-list order
     // (see buildArena). Depth -1 keeps them just above the background (-2).
     var spr = self.add.sprite(sp.x, sp.y, "dude").setScale(2).setDepth(-1);
-    spr.setFrame(chars[slot] === "player2" ? 10 : 0);
+    spr.setFrame(matchIdleFrame(chars[slot])); // F14: by role, not slot id
     return spr;
   });
   this.bulletPool = [];
@@ -1461,8 +1485,8 @@ OnlineMatch.renderFrame = function (frame) {
     // is purely a visual read of the interpolated position delta).
     var last = this._lastPos[slot];
     var moving = last && Math.abs(p.x - last.x) + Math.abs(p.y - last.y) > 0.4;
-    var walkKey = p.character === "player2" ? "m_walk2" : "m_walk";
-    var idleFrameIdx = p.character === "player2" ? 10 : 0;
+    var walkKey = matchWalkKey(p.character); // F14: mage -> mago, melee -> carinha
+    var idleFrameIdx = matchIdleFrame(p.character);
     // Phaser 3.19: read the current anim key off `currentAnim` (no getName()).
     var curKey = spr.anims.currentAnim ? spr.anims.currentAnim.key : null;
     if (moving) {
