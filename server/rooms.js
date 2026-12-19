@@ -77,6 +77,11 @@ class Room {
   remove(id) {
     this.sockets = this.sockets.filter((s) => s !== id);
     delete this.players[id];
+    // F12 #3: a membership change invalidates any pending rematch consent. Clear
+    // the slot-keyed accepts here (the one canonical departure point) so a
+    // departed player's stale accept can never help satisfy the both-accept gate
+    // for whoever occupies that slot next. (ctor + rearmForRematch also clear.)
+    this.rematchAccepts = {};
   }
 
   // Slot index (0 = host) of a socket, or -1 if not a member.
@@ -150,8 +155,11 @@ class RoomManager {
     return this.rooms.get(code);
   }
 
-  // Find the room a given socket currently belongs to (membership is unique in
-  // this model — a socket is only ever in one room), or null.
+  // Find the room a given socket currently belongs to, or null. Membership is
+  // unique in this model — F12 #1 makes create_room/join_room drop any prior
+  // room before entering a new one, so a socket is only ever in ONE room and this
+  // can never silently return a stale/second room. (Deleted rooms are removed
+  // from `this.rooms`, so a GC'd zombie is never returned either.)
   findBySocket(socketId) {
     for (const room of this.rooms.values()) {
       if (room.hasSocket(socketId)) return room;
@@ -208,11 +216,53 @@ function maybeBothReady(io, room) {
   sim.startMatch(io, room);
 }
 
+// F12 — the SINGLE room-departure path, shared by leave_room, disconnect AND the
+// create_room/join_room one-room-per-socket enforcement. Removes `socket` from
+// every room it belongs to (all EXCEPT keepCode when given — create/join keep the
+// room being entered) and fully resolves each affected room:
+//   - stop its authoritative sim loop (no orphaned 30Hz interval),
+//   - GC a room left empty,
+//   - a room that still has a survivor gets a player_left; and if the departure
+//     happened mid-match ('in_progress') or post-match ('finished') the WHOLE
+//     room is torn down (survivor's socket evicted + room GC'd). F6 already
+//     routes the lone survivor to the menu and the match can never resume, so
+//     this kills the count==1 ZOMBIE that used to leak — stuck forever in
+//     'in_progress'/'finished', rejecting every future join on that code (#2).
+// Room.remove() clears that room's stale rematchAccepts (#3). A 'lobby' room that
+// merely drops to one player is KEPT (a new guest can still join). Returns the
+// affected rooms.
+function releaseSocket(io, socket, manager, reason, keepCode) {
+  const affected = [];
+  // Snapshot the room list: we delete from the manager while iterating.
+  for (const room of [...manager.rooms.values()]) {
+    if (keepCode && room.code === keepCode) continue;
+    if (!room.hasSocket(socket.id)) continue;
+    room.remove(socket.id);
+    sim.stopMatch(room); // idempotent; no-op if this room had no running loop
+    socket.leave(room.code); // drop the leaver's socket.io room membership too
+    if (room.count === 0) {
+      manager.delete(room.code);
+    } else {
+      io.to(room.code).emit("player_left", { code: room.code, players: room.count, reason });
+      if (room.status === "in_progress" || room.status === "finished") {
+        io.in(room.code).socketsLeave(room.code); // evict the lone survivor server-side
+        manager.delete(room.code); // ... and GC — no count==1 zombie (#2)
+      }
+    }
+    affected.push(room);
+  }
+  return affected;
+}
+
 // Wire one connected socket's online-room events to the shared manager.
 // server.js calls this once per connection, alongside the local handlers.
 function registerRoomHandlers(io, socket, manager) {
   // create_room: mint a unique code, create the room, host joins, reply with code.
   socket.on("create_room", () => {
+    // F12 #1: a socket belongs to AT MOST one room. Drop any prior membership
+    // (notifying/tearing down per #2) before minting a new one, so findBySocket
+    // can never route this socket's handlers to a stale room.
+    releaseSocket(io, socket, manager, "left");
     let room;
     try {
       room = manager.create();
@@ -254,6 +304,10 @@ function registerRoomHandlers(io, socket, manager) {
       socket.emit("room_error", { reason: "full", code });
       return;
     }
+    // F12 #1: now that the target join is known-valid, leave any OTHER room this
+    // socket was in (keepCode = this room, so an idempotent re-join of the SAME
+    // code never tears itself down) — one room per socket, no cross-room misroute.
+    releaseSocket(io, socket, manager, "left", code);
     room.add(socket.id);
     socket.join(code);
     // O8: emit room_ready PER-SOCKET so each member learns its OWN slot via
@@ -371,14 +425,10 @@ function registerRoomHandlers(io, socket, manager) {
   // this emit never flushes (the client navigates away right after). An `ack`
   // (left_room) lets a client that stays connected proceed deterministically.
   socket.on("leave_room", () => {
-    const affected = manager.leaveAll(socket.id);
-    for (const room of affected) {
-      sim.stopMatch(room);
-      socket.leave(room.code); // drop the socket.io room membership too
-      if (room.count > 0) {
-        io.to(room.code).emit("player_left", { code: room.code, players: room.count, reason: "left" });
-      }
-    }
+    // F12: single teardown path (stops the sim, notifies the survivor, and GCs a
+    // mid/post-match room so no count==1 zombie leaks — #2). left_room still acks
+    // the leaver so a client that stays connected proceeds deterministically.
+    releaseSocket(io, socket, manager, "left");
     socket.emit("left_room");
   });
 
@@ -414,6 +464,17 @@ function registerRoomHandlers(io, socket, manager) {
         return;
       }
       next.timeLimitMs = v;
+    }
+    // F12 #4: reject a match that could NEVER end — with no target score AND no
+    // time limit, neither end-branch can fire (combatStep needs targetScore > 0,
+    // the loop's time check needs timeLimitMs > 0), so the room would be stuck
+    // in_progress forever. Each field's individual 0 sentinel stays legal
+    // (0 target = time-only match, 0 time = score-only); only BOTH-zero is
+    // unwinnable. Checked on the MERGED settings so zeroing one while the other
+    // is already 0 is caught too.
+    if (next.targetScore === 0 && next.timeLimitMs === 0) {
+      socket.emit("room_error", { reason: "unwinnable" });
+      return;
     }
     room.settings = next;
     io.to(room.code).emit("settings_updated", { code: room.code, settings: room.settings });
@@ -459,13 +520,9 @@ function registerRoomHandlers(io, socket, manager) {
   // garbage-collected by the manager. Any running sim loop for an affected room
   // is stopped so no interval is orphaned (reconnect/resume is O8).
   socket.on("disconnect", () => {
-    const affected = manager.leaveAll(socket.id);
-    for (const room of affected) {
-      sim.stopMatch(room);
-      if (room.count > 0) {
-        io.to(room.code).emit("player_left", { code: room.code, players: room.count, reason: "disconnect" });
-      }
-    }
+    // F12: same single teardown path as leave_room — a hard drop mid/post-match
+    // also GCs the room rather than leaving the survivor's slot stuck (#2).
+    releaseSocket(io, socket, manager, "disconnect");
   });
 }
 
@@ -473,6 +530,7 @@ module.exports = {
   Room,
   RoomManager,
   registerRoomHandlers,
+  releaseSocket,
   ownSlotOf,
   MAX_PLAYERS,
   CODE_LEN,
