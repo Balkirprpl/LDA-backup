@@ -57,6 +57,20 @@
     return { emit: "leave_room", route: "menu", url: MENU_URL, notice: null };
   }
 
+  // connectionLostAction() -> what the LOCAL player does when OUR OWN socket drops
+  // (disconnect / connect_error), e.g. mid-match. socket.io reconnects with a NEW
+  // id and the server already tore our slot/room down on the drop, so there is
+  // nothing to resume — route to the menu with a notice rather than freeze on the
+  // last snapshot behind a status line. Distinct from survivorAction /
+  // partnerGoneMessage: this is OUR connection failing, not the opponent leaving.
+  function connectionLostAction() {
+    return {
+      route: "menu",
+      url: MENU_URL,
+      notice: "Lost the connection to the server \u2014 returning to the menu.",
+    };
+  }
+
   // --- rematch handshake (gameover) -----------------------------------------
   // The local player's side of the both-accept gate. Clicking Rematch does NOT
   // advance to char-select; it records acceptance with the server and waits. The
@@ -105,6 +119,7 @@
     partnerGoneMessage: partnerGoneMessage,
     survivorAction: survivorAction,
     leaveAction: leaveAction,
+    connectionLostAction: connectionLostAction,
     rematchClickAction: rematchClickAction,
     rematchReadyAction: rematchReadyAction,
     gameoverPartnerLeftAction: gameoverPartnerLeftAction,

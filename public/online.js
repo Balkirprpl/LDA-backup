@@ -501,6 +501,7 @@ OnlineCharSelect.init = function (data) {
   this.amHost = CS ? CS.isHost(this.ownSlot) : this.ownSlot === 0;
   this.settings = CS ? Object.assign({}, CS.DEFAULT_SETTINGS) : { targetScore: 5, timeLimitMs: 60000 };
   this.slots = null; // latest per-slot display model
+  this._leaving = false; // F-B: set once we commit to a transition (match / menu)
 };
 
 OnlineCharSelect.preload = function () {
@@ -705,7 +706,12 @@ OnlineCharSelect.wireSocket = function () {
     }
   };
   var onBothReady = function (data) {
-    // Both players locked in — carry everything into the match scene (O7d).
+    // Both players locked in — carry everything into the match scene (O7d). F-B:
+    // committing to the match is a transition; mark it so a same-frame player_left
+    // (deferred shutdown keeps onPlayerLeft live a frame) can't bounce us to the
+    // menu instead, and a duplicate both_ready can't double-start.
+    if (scene._leaving) return;
+    scene._leaving = true;
     scene.scene.start("OnlineMatch", {
       code: (data && data.code) || scene.roomCode,
       players: (data && data.players) || scene.slots,
@@ -725,6 +731,10 @@ OnlineCharSelect.wireSocket = function () {
   // to stay for (you can't pick/ready/play alone), so route the survivor straight
   // to the menu with a notice instead of leaving them on a dead-end status line.
   var onPlayerLeft = function (data) {
+    // F-B: if both players just readied (onBothReady scheduled the match scene),
+    // ignore a straggling player_left so we show the match, not the menu.
+    if (scene._leaving) return;
+    scene._leaving = true;
     var reason = (data && data.reason) || "left";
     var act = NF ? NF.survivorAction(reason) : { notice: "Your opponent left the room." };
     scene.setStatus(act.notice || "", BAD);
@@ -896,6 +906,11 @@ OnlineMatch.init = function (data) {
   this.snapBuffer = [];
   this._lastPos = [null, null]; // for walk/idle anim detection, by slot
   this._over = false; // set once on match_over so the transition fires exactly once
+  this._leaving = false; // F-A/F-B: set once we commit to routing OUT to the menu
+  // F-D: first-snapshot latch. onSnapshot flips this to false (and shows the
+  // "In match" status) exactly once; a truthy start makes that branch fire on the
+  // first snapshot without relying on an undefined read.
+  this._waiting = true;
 
   // O7e input state (send-only; the authoritative result comes back in the next
   // snapshot — NO client prediction). All reset here so a rematch (O7f scene
@@ -989,20 +1004,49 @@ OnlineMatch.create = function () {
     // survivor (the server stops the sim loop), so route them to the menu with a
     // notice rather than freezing on the last snapshot behind a status line.
     var onLeft = function (data) {
+      // F-B: once the match has ended (onMatchOver scheduled the gameover scene) or
+      // we have already committed to leaving, a straggling player_left must NOT
+      // route us out — Phaser defers shutdown by a frame, so this handler is still
+      // live after onMatchOver. Without the guard a same-frame match_over +
+      // player_left would bounce the winner to the menu instead of the RESULT.
+      if (scene._over || scene._leaving) return;
+      scene._leaving = true;
       var reason = (data && data.reason) || "disconnect";
       var act = NF ? NF.survivorAction(reason) : { notice: "Your opponent left the match." };
+      scene.setStatus(act.notice || "", BAD);
+      routeToMenu(act.notice || null);
+    };
+    // F-A: OUR OWN socket dropping mid-match (a blip where the page stays open).
+    // Unlike OnlineLobby, the match scene used to ignore its own disconnect, so a
+    // dropped/reconnecting player sat frozen on the last snapshot with no way out.
+    // socket.io reconnects with a NEW id and the server already tore our slot down,
+    // so route to the menu via the shared F1/F6 netflow path. Same _over/_leaving
+    // guard: must not fire during the gameover transition or more than once.
+    var onNetDrop = function () {
+      if (scene._over || scene._leaving) return;
+      scene._leaving = true;
+      var act = NF ? NF.connectionLostAction() : { notice: "Lost the connection to the server." };
       scene.setStatus(act.notice || "", BAD);
       routeToMenu(act.notice || null);
     };
     this.socket.on("snapshot", onSnap);
     this.socket.on("match_over", onOver);
     this.socket.on("player_left", onLeft);
+    this.socket.on("disconnect", onNetDrop);
+    this.socket.on("connect_error", onNetDrop);
     this.events.once("shutdown", function () {
       scene.socket.off("snapshot", onSnap);
       scene.socket.off("match_over", onOver);
       scene.socket.off("player_left", onLeft);
+      scene.socket.off("disconnect", onNetDrop);
+      scene.socket.off("connect_error", onNetDrop);
     });
     this.setStatus("Connected \u2014 waiting for the first snapshot\u2026", MUTED);
+    // F-C: seed the server with our OWN default facing so the pre-first-mouse aim
+    // matches the idle shell (host faces right = 0, guest faces left = DEFAULT_AIM
+    // [1]) instead of the bare server default (0 = right for both). One-shot; real
+    // pointer aim takes over on the first mouse move (emitInputs, gated on _haveAim).
+    this.socket.emit("player_aim", { a: DEFAULT_AIM[this.ownSlot] });
   } else {
     this.setStatus("Offline preview (no connection) \u2014 static shell.", MUTED);
   }
@@ -1106,6 +1150,19 @@ OnlineMatch.buildHud = function () {
     .text(W / 2, ARENA_H - 16, "", { fontFamily: FONT, fontSize: "13px", color: MUTED })
     .setOrigin(0.5)
     .setDepth(this.hudDepth);
+
+  // F-A: a voluntary in-UI Leave control so a player can quit a match without
+  // closing the tab (which was the only escape). Same plumbing as the F1
+  // char-select/gameover Leave: emit leave_room (frees the slot + notifies the
+  // partner immediately) then route to the menu. _leaving stops the net-drop /
+  // player_left handlers double-routing once we navigate. Unobtrusive bottom-left;
+  // safe to restyle. setDepth keeps it above the foreground arena overlay.
+  var scene = this;
+  this.leaveBtn = makeButton(this, 64, ARENA_H - 22, "Leave", "#333040", "#4a4658", function () {
+    scene._leaving = true;
+    doLeaveToMenu(scene.socket);
+  });
+  this.leaveBtn.setDepth(this.hudDepth);
 };
 
 OnlineMatch.buildHudPanel = function (slot) {
@@ -1614,6 +1671,7 @@ OnlineGameOver.init = function (data) {
   // F6: have WE accepted a rematch and are now waiting on the other player? Until
   // the server confirms BOTH accepted (rematch_ready) we stay on this screen.
   this.waiting = false;
+  this._leaving = false; // F-B: set once we commit to a transition (rematch / menu)
   // F8: the chosen skin per slot, so the final-score rows can read "Host
   // (Player 1 · Mage)" etc. — seats named Host/Guest (never a bare "Player N"
   // that collides with the skin picker), qualified by the picked skin.
@@ -1695,17 +1753,27 @@ OnlineGameOver.create = function () {
     // F6(1): the rematch handshake. We asked (waiting) -> advance only when the
     // server confirms BOTH accepted (rematch_ready). Until then we hold here.
     var onReady = function () {
+      // F-B: advancing to the rematch is a transition; mark it so a same-frame
+      // player_left (deferred shutdown keeps onLeft live a frame) can't route us to
+      // the menu instead of into char-select.
+      if (scene._leaving) return;
+      scene._leaving = true;
       scene.enterRematch();
     };
     // F6(1)/(2): the partner left/disconnected. If we were waiting on the
     // rematch, or it was a hard disconnect, route to the menu (don't strand us);
     // otherwise keep the score readable but disable the now-impossible rematch.
     var onLeft = function (data) {
+      // F-B: if we have already committed to a transition (rematch_ready accepted,
+      // or an earlier route-out), ignore a straggling player_left — same deferred-
+      // shutdown race as onReady above, in the other direction.
+      if (scene._leaving) return;
       var reason = (data && data.reason) || "disconnect";
       var act = NF
         ? NF.gameoverPartnerLeftAction(reason, scene.waiting)
         : { route: "menu", notice: "Your opponent left." };
       if (act.route === "menu") {
+        scene._leaving = true;
         scene.setStatus(act.notice || "", BAD);
         routeToMenu(act.notice || null);
         return;
