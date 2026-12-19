@@ -357,30 +357,53 @@ OnlineLobby.setButtonsEnabled = function (on) {
 };
 
 // wire socket.io events to the live scene instance.
+//
+// F9 — named handler refs + a shutdown teardown (the same pattern O7f/F1/F6
+// applied to OnlineCharSelect/OnlineMatch/OnlineGameOver). io() with no args
+// returns the ONE shared socket for this origin, so each time the lobby is
+// (re-)entered — Back-to-menu then Online again, or a failed join then a retry
+// that rebuilds the scene — wireSocket runs again on that SAME socket. Without
+// teardown the listeners would STACK: a second room_created/room_ready/etc.
+// would fire into the previous (dead) scene too, double-navigating. So we keep
+// named refs and remove EXACTLY those on shutdown. The socket itself outlives
+// the scene (it is handed to OnlineCharSelect on room_ready), so we only .off
+// our own handlers — never disconnect it.
 function wireSocket(scene) {
   var s = scene.socket;
-  s.on("room_created", function (data) {
+  var onRoomCreated = function (data) {
     scene.onRoomCreated(data);
-  });
-  s.on("room_ready", function (data) {
+  };
+  var onRoomReady = function (data) {
     scene.onRoomReady(data);
-  });
-  s.on("room_error", function (data) {
+  };
+  var onRoomError = function (data) {
     scene.onRoomError(data);
-  });
-  s.on("connect_error", function () {
+  };
+  var onConnectError = function () {
     scene.clearReplyTimeout();
     if (scene.mode === "creating" || scene.mode === "joining" || scene.mode === "idle") {
       scene.setButtonsEnabled(true);
       scene.setStatus("Can't reach the server. Is it running? Retrying\u2026", BAD);
     }
-  });
-  s.on("disconnect", function () {
+  };
+  var onDisconnect = function () {
     scene.clearReplyTimeout();
     if (scene.mode !== "created") {
       scene.setButtonsEnabled(true);
       scene.setStatus("Lost the connection to the server.", BAD);
     }
+  };
+  s.on("room_created", onRoomCreated);
+  s.on("room_ready", onRoomReady);
+  s.on("room_error", onRoomError);
+  s.on("connect_error", onConnectError);
+  s.on("disconnect", onDisconnect);
+  scene.events.once("shutdown", function () {
+    s.off("room_created", onRoomCreated);
+    s.off("room_ready", onRoomReady);
+    s.off("room_error", onRoomError);
+    s.off("connect_error", onConnectError);
+    s.off("disconnect", onDisconnect);
   });
 }
 
