@@ -130,8 +130,9 @@
   //   "exec"  -> fall back to a <textarea> + document.execCommand('copy')
   // The scene still guards the async call in try/catch (writeText can reject OR
   // throw synchronously) and drops to "exec" on any failure; "exec" can itself
-  // fail (execCommand returns false), after which the UI leaves the link
-  // selected for a manual Ctrl+C.
+  // fail (execCommand returns false), after which the UI points the user at the
+  // link it renders below the status line (the offscreen <textarea> is already
+  // gone and the status is a canvas Text object, so there is nothing to Ctrl+C).
   function clipboardMethod(nav) {
     if (nav && nav.clipboard && typeof nav.clipboard.writeText === "function") {
       return "async";
@@ -141,10 +142,13 @@
 
   // copyFeedback(ok) -> the transient button label + status line for a copy
   // attempt's outcome. Pure so the exact words are pinned by a test.
+  // On failure the wording must NOT imply a working Ctrl+C: nothing on screen is
+  // selectable (see clipboardMethod's note), so it points at the link rendered
+  // on the line below.
   function copyFeedback(ok) {
     return ok
       ? { button: "Copied!", status: "Invite link copied!" }
-      : { button: "Press Ctrl+C", status: "Couldn't copy automatically \u2014 the link is selected, press Ctrl+C:" };
+      : { button: "Copy failed", status: "Couldn't copy automatically \u2014 use the link below:" };
   }
 
   return {

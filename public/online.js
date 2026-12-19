@@ -276,7 +276,7 @@ OnlineLobby.copyLink = function () {
     : window.location.href;
   var scene = this;
 
-  // Transient button feedback: flip the label to "Copied!" / "Press Ctrl+C",
+  // Transient button feedback: flip the label to "Copied!" / "Copy failed",
   // then revert to the original after a moment. A generation token makes sure a
   // stale revert can't clobber the label a newer click set.
   var ORIG = "Copy invite link";
@@ -291,15 +291,16 @@ OnlineLobby.copyLink = function () {
     }
   }
   function done(ok) {
-    var fb = L ? L.copyFeedback(ok) : { button: ok ? "Copied!" : "Press Ctrl+C", status: ok ? "Invite link copied!" : "Copy the link:" };
+    var fb = L ? L.copyFeedback(ok) : { button: ok ? "Copied!" : "Copy failed", status: ok ? "Invite link copied!" : "Couldn't copy automatically \u2014 use the link below:" };
     flashButton(fb.button);
     scene.setStatus(fb.status + "\n" + link, ok ? OK : GOLD);
   }
 
   // Fallback: a temporary off-screen <textarea> + execCommand('copy'). Works in
   // the NON-secure (http) contexts where navigator.clipboard is undefined; if
-  // execCommand is unsupported/blocked it returns false and we leave the link
-  // selected so the user can press Ctrl+C.
+  // execCommand is unsupported/blocked it returns false and done(false) points
+  // the user at the link rendered below the status (the textarea is removed here
+  // and setStatus draws to a canvas, so there is nothing selectable to Ctrl+C).
   function execFallback() {
     var ok = false;
     try {
