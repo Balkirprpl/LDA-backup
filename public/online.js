@@ -81,21 +81,27 @@ OnlineLobby.create = function () {
     .setOrigin(0.5);
 
   // ---- buttons -----------------------------------------------------------
-  this.createBtn = makeButton(this, W / 2, 210, "Create Room", ACCENT, ACCENT_HI, function () {
+  // O9: Quick Match is the headline action (public FIFO matchmaking — no code to
+  // share), with the private Create/Join pair below it.
+  this.quickBtn = makeButton(this, W / 2, 196, "Quick Match", ACCENT, ACCENT_HI, function () {
+    scene.doQuickMatch();
+  });
+
+  this.createBtn = makeButton(this, W / 2, 262, "Create Room", "#2c3e8c", "#3d55c0", function () {
     scene.doCreate();
   });
 
-  this.joinBtn = makeButton(this, W / 2, 285, "Join Room", "#2c3e8c", "#3d55c0", function () {
+  this.joinBtn = makeButton(this, W / 2, 324, "Join Room", "#2c3e8c", "#3d55c0", function () {
     scene.enterTyping();
   });
 
   // ---- code field (for Join) --------------------------------------------
   this.codeLabel = this.add
-    .text(W / 2, 360, "", { fontFamily: FONT, fontSize: "16px", color: MUTED })
+    .text(W / 2, 388, "", { fontFamily: FONT, fontSize: "16px", color: MUTED })
     .setOrigin(0.5)
     .setVisible(false);
   this.codeField = this.add
-    .text(W / 2, 395, "", {
+    .text(W / 2, 423, "", {
       fontFamily: "Consolas, monospace",
       fontSize: "40px",
       color: GOLD,
@@ -107,7 +113,7 @@ OnlineLobby.create = function () {
     .setOrigin(0.5)
     .setVisible(false);
   this.codeHint = this.add
-    .text(W / 2, 445, "Type a 5-letter code, then press Enter", {
+    .text(W / 2, 473, "Type a 5-letter code, then press Enter", {
       fontFamily: FONT,
       fontSize: "14px",
       color: MUTED,
@@ -180,7 +186,7 @@ OnlineLobby.create = function () {
 // --- actions --------------------------------------------------------------
 
 OnlineLobby.doCreate = function () {
-  if (this.mode === "creating" || this.mode === "joining") return;
+  if (this.mode === "creating" || this.mode === "joining" || this.mode === "searching") return;
   this.exitTyping();
   // Own-slot is decided by the room lifecycle, NOT socket id: whoever runs
   // create_room is slot 0 (host). Carried forward into char-select (O7c).
@@ -193,8 +199,25 @@ OnlineLobby.doCreate = function () {
   this.socket.emit("create_room");
 };
 
+OnlineLobby.doQuickMatch = function () {
+  if (this.mode === "creating" || this.mode === "joining" || this.mode === "searching") return;
+  this.exitTyping();
+  // Own-slot is decided by the server (queue order: first waiter hosts). Seed a
+  // guest default; onRoomReady prefers the server's authoritative `you` echo.
+  this.ownSlot = 1;
+  this.mode = "searching";
+  this.myCode = null;
+  this.setButtonsEnabled(false);
+  this.copyBtn.setVisible(false);
+  // No armReplyTimeout here: a quick match legitimately waits (indefinitely) for
+  // an opponent to show up, so there is no "no response" deadline to trip. The
+  // reply IS room_ready, handled by the shared onRoomReady.
+  this.setStatus("Searching for an opponent\u2026", INK);
+  this.socket.emit("quick_match");
+};
+
 OnlineLobby.enterTyping = function () {
-  if (this.mode === "creating" || this.mode === "joining") return;
+  if (this.mode === "creating" || this.mode === "joining" || this.mode === "searching") return;
   this.mode = "typing";
   this.copyBtn.setVisible(false);
   this.codeLabel.setText("ROOM CODE").setVisible(true);
@@ -403,6 +426,7 @@ OnlineLobby.setStatus = function (text, color) {
 };
 
 OnlineLobby.setButtonsEnabled = function (on) {
+  setButtonEnabled(this.quickBtn, on);
   setButtonEnabled(this.createBtn, on);
   setButtonEnabled(this.joinBtn, on);
 };
@@ -432,7 +456,12 @@ function wireSocket(scene) {
   };
   var onConnectError = function () {
     scene.clearReplyTimeout();
-    if (scene.mode === "creating" || scene.mode === "joining" || scene.mode === "idle") {
+    if (
+      scene.mode === "creating" ||
+      scene.mode === "joining" ||
+      scene.mode === "searching" ||
+      scene.mode === "idle"
+    ) {
       scene.setButtonsEnabled(true);
       scene.setStatus("Can't reach the server. Is it running? Retrying\u2026", BAD);
     }

@@ -131,6 +131,52 @@ class Room {
 class RoomManager {
   constructor() {
     this.rooms = new Map(); // code -> Room
+    // O9 public quick-match: FIFO queue of sockets waiting to be auto-paired.
+    // Holds live socket objects (not just ids) so a pairing can socket.join the
+    // new room's socket.io room for the waiter. At most ONE socket at a time
+    // ever sits here before a partner arrives — the moment a second waiter shows
+    // up they are paired into a Room and the queue drains back to empty.
+    this.waiting = [];
+  }
+
+  // --- O9 quick-match FIFO queue -----------------------------------------
+  // All queue mutation lives on the manager so there is ONE source of truth for
+  // "who is waiting", mirroring how `rooms` is the one source of truth for
+  // membership. The socket handlers never touch `this.waiting` directly.
+
+  isWaiting(id) {
+    return this.waiting.some((s) => s.id === id);
+  }
+
+  // Add a socket to the back of the FIFO queue. Idempotent: a socket already
+  // waiting is NOT enqueued again (no double-enqueue on a repeated quick_match),
+  // and it keeps its original place in line. Returns true only on a real enqueue.
+  enqueueWaiter(socket) {
+    if (this.isWaiting(socket.id)) return false;
+    this.waiting.push(socket);
+    return true;
+  }
+
+  // Remove a socket from the queue by id (leave_room / disconnect / switch to
+  // create/join). Returns the removed socket, or null if it wasn't waiting — so
+  // no orphaned/leaked queue entry survives a departure.
+  dequeueWaiter(id) {
+    const i = this.waiting.findIndex((s) => s.id === id);
+    if (i === -1) return null;
+    return this.waiting.splice(i, 1)[0];
+  }
+
+  // Pop the FIRST still-connected waiter (excluding `excludeId`, so a socket is
+  // never paired with itself). Stale/disconnected entries are discarded as we go
+  // — a backstop; the disconnect handler already dequeues them. null if none.
+  takeWaiter(excludeId) {
+    while (this.waiting.length) {
+      const s = this.waiting.shift();
+      if (s.id === excludeId) continue;
+      if (s.connected === false) continue;
+      return s;
+    }
+    return null;
   }
 
   _genCode() {
@@ -259,6 +305,9 @@ function releaseSocket(io, socket, manager, reason, keepCode) {
 function registerRoomHandlers(io, socket, manager) {
   // create_room: mint a unique code, create the room, host joins, reply with code.
   socket.on("create_room", () => {
+    // O9: leaving the quick-match queue to host a private room drops the queue
+    // seat, so a stale waiter can never be paired after switching to Create.
+    manager.dequeueWaiter(socket.id);
     // F12 #1: a socket belongs to AT MOST one room. Drop any prior membership
     // (notifying/tearing down per #2) before minting a new one, so findBySocket
     // can never route this socket's handlers to a stale room.
@@ -285,6 +334,9 @@ function registerRoomHandlers(io, socket, manager) {
   // join_room {code}: validate (exists? in progress? full?) then join; on
   // success broadcast room_ready to BOTH members. Explicit errors, never silence.
   socket.on("join_room", (payload) => {
+    // O9: switching from the quick-match queue to an explicit join drops the
+    // queue seat (same reasoning as create_room).
+    manager.dequeueWaiter(socket.id);
     const raw = payload && typeof payload.code === "string" ? payload.code : null;
     const code = raw ? raw.trim().toUpperCase() : null;
     if (!code) {
@@ -317,6 +369,55 @@ function registerRoomHandlers(io, socket, manager) {
     for (const id of room.sockets) {
       io.to(id).emit("room_ready", {
         code,
+        players: room.count,
+        you: ownSlotOf(room.sockets, id),
+      });
+    }
+  });
+
+  // quick_match: public FIFO matchmaking. A socket asks to be auto-paired with
+  // the next waiter. If someone is already waiting, the FIRST two in line are
+  // paired into a fresh Room (REUSING the O2 Room model — not a second room
+  // type) and BOTH get the SAME room_ready contract join_room emits, so the
+  // client's existing room_ready -> OnlineCharSelect flow Just Works. Otherwise
+  // this socket takes a seat at the back of the queue until a partner arrives.
+  socket.on("quick_match", () => {
+    // Already queued -> idempotent: a repeated quick_match keeps the existing
+    // FIFO seat (no double-enqueue) and does nothing else. Checked FIRST so the
+    // socket's place in line is never lost to a stray second click. A waiting
+    // socket is in no room, so there is nothing to release here.
+    if (manager.isWaiting(socket.id)) return;
+    // One room per socket (mirrors create/join): drop any prior room membership
+    // before entering matchmaking, so we never pair a socket that's still half
+    // in an old room.
+    releaseSocket(io, socket, manager, "left");
+    const partner = manager.takeWaiter(socket.id);
+    if (!partner) {
+      // No partner yet — wait. (disconnect/leave_room dequeue us, so no leak.)
+      manager.enqueueWaiter(socket);
+      return;
+    }
+    // Two waiters -> a real Room. The partner was waiting first, so it becomes
+    // the host (slot 0); the arriving socket is the guest (slot 1).
+    let room;
+    try {
+      room = manager.create();
+    } catch (err) {
+      socket.emit("room_error", { reason: "server_error" });
+      // Minting failed: don't strand the partner — put it back at the FRONT of
+      // the queue (it was first) so the next quick_match re-pairs it.
+      if (partner.connected !== false) manager.waiting.unshift(partner);
+      return;
+    }
+    room.add(partner.id);
+    room.add(socket.id);
+    partner.join(room.code);
+    socket.join(room.code);
+    // Same per-socket room_ready as join_room: each side learns its OWN slot via
+    // `you` (host 0, guest 1); payload is otherwise identical (code + count).
+    for (const id of room.sockets) {
+      io.to(id).emit("room_ready", {
+        code: room.code,
         players: room.count,
         you: ownSlotOf(room.sockets, id),
       });
@@ -425,6 +526,9 @@ function registerRoomHandlers(io, socket, manager) {
   // this emit never flushes (the client navigates away right after). An `ack`
   // (left_room) lets a client that stays connected proceed deterministically.
   socket.on("leave_room", () => {
+    // O9: Back/Leave while quick-matching cancels the search — drop the queue
+    // seat so no orphaned waiter is left behind to be paired later.
+    manager.dequeueWaiter(socket.id);
     // F12: single teardown path (stops the sim, notifies the survivor, and GCs a
     // mid/post-match room so no count==1 zombie leaks — #2). left_room still acks
     // the leaver so a client that stays connected proceeds deterministically.
@@ -520,6 +624,10 @@ function registerRoomHandlers(io, socket, manager) {
   // garbage-collected by the manager. Any running sim loop for an affected room
   // is stopped so no interval is orphaned (reconnect/resume is O8).
   socket.on("disconnect", () => {
+    // O9: a socket that drops while waiting in the quick-match queue must be
+    // removed from it — otherwise a dead socket lingers and would be handed out
+    // as a "partner" to the next searcher (no orphaned/leaked queue entries).
+    manager.dequeueWaiter(socket.id);
     // F12: same single teardown path as leave_room — a hard drop mid/post-match
     // also GCs the room rather than leaving the survivor's slot stuck (#2).
     releaseSocket(io, socket, manager, "disconnect");
