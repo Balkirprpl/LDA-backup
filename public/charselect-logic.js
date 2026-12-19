@@ -57,6 +57,33 @@
     return VALID_CHARACTERS.indexOf(id) !== -1;
   }
 
+  // --- seat vs. skin labels (F7 fix) ---------------------------------------
+  //
+  // THE BUG THE USER SAW: the scene used to label the two SEATS "Player 1
+  // (host)" / "Player 2" AND label the two skin-pick buttons "Player 1" /
+  // "Player 2" — but those are the roster SKIN ids (player1 = Mage, player2 =
+  // Melee; server/sim.js roleOf). So when, e.g., the HOST (seat "Player 1")
+  // picks the player2 skin, the panel titled "Player 1 (host)" correctly shows
+  // the player2 character. The render is right and per-slot, but the shared
+  // word "Player 1/2" made it read as "the character changed for the owner."
+  // Fix: seats are named HOST / GUEST, never "Player N", so a seat label can
+  // never collide with a skin name again. These are pure so the rule is tested.
+  var SEAT_NAMES = ["Host", "Guest"]; // index == slot
+  function seatName(slot) {
+    return SEAT_NAMES[slot] || "Seat " + (slot + 1);
+  }
+  // seatLabel(slot, ownSlot) -> the panel title: the seat name plus a YOU tag on
+  // the viewer's own seat. Deliberately contains no "Player N" skin wording.
+  function seatLabel(slot, ownSlot) {
+    return seatName(slot) + (slot === ownSlot ? " \u2014 YOU" : "");
+  }
+  // skinLabel(id) -> human name for a roster skin, including its asymmetric
+  // combat role, so the pick buttons/panels read as fighters, not seats.
+  var SKIN_LABELS = { player1: "Player 1 \u00b7 Mage", player2: "Player 2 \u00b7 Melee" };
+  function skinLabel(id) {
+    return SKIN_LABELS[id] || id;
+  }
+
   // --- character_selected payload -> per-slot display state ----------------
 
   // toSlotDisplay(payload, ownSlot) -> a FIXED-LENGTH (MAX_PLAYERS) array of
@@ -139,6 +166,9 @@
     isHost: isHost,
     ownSlotForRole: ownSlotForRole,
     isValidCharacter: isValidCharacter,
+    seatName: seatName,
+    seatLabel: seatLabel,
+    skinLabel: skinLabel,
     toSlotDisplay: toSlotDisplay,
     bothReady: bothReady,
     stepScore: stepScore,

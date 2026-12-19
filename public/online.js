@@ -504,7 +504,7 @@ OnlineCharSelect.create = function () {
   // ---- header -----------------------------------------------------------
   this.add.text(W / 2, 40, "Character Select", { fontFamily: FONT, fontSize: "36px", color: GOLD }).setOrigin(0.5);
   this.add
-    .text(W / 2, 78, "Room " + this.roomCode + "   \u2022   You are " + (this.amHost ? "Player 1 (host)" : "Player 2"), {
+    .text(W / 2, 78, "Room " + this.roomCode + "   \u2022   You are the " + (CS ? CS.seatName(this.ownSlot) : this.amHost ? "Host" : "Guest"), {
       fontFamily: FONT,
       fontSize: "15px",
       color: MUTED,
@@ -516,12 +516,14 @@ OnlineCharSelect.create = function () {
 
   // ---- your pick controls ----------------------------------------------
   this.add
-    .text(W / 2, 360, "Your skin:", { fontFamily: FONT, fontSize: "16px", color: INK })
+    .text(W / 2, 360, "Choose your fighter:", { fontFamily: FONT, fontSize: "16px", color: INK })
     .setOrigin(0.5);
-  this.pickP1 = makeButton(this, W / 2 - 90, 400, "Player 1", "#2c3e8c", "#3d55c0", function () {
+  // Buttons name the SKIN + its role (player1 = Mage, player2 = Melee) so the
+  // pick never reads as choosing a seat. Labels via the pure skinLabel helper.
+  this.pickP1 = makeButton(this, W / 2 - 120, 400, CS ? CS.skinLabel("player1") : "Player 1", "#2c3e8c", "#3d55c0", function () {
     scene.pickCharacter("player1");
   });
-  this.pickP2 = makeButton(this, W / 2 + 90, 400, "Player 2", "#2c3e8c", "#3d55c0", function () {
+  this.pickP2 = makeButton(this, W / 2 + 120, 400, CS ? CS.skinLabel("player2") : "Player 2", "#2c3e8c", "#3d55c0", function () {
     scene.pickCharacter("player2");
   });
 
@@ -595,8 +597,11 @@ OnlineCharSelect.create = function () {
 OnlineCharSelect.buildPanel = function (slot, x) {
   var isYou = slot === this.ownSlot;
   var border = this.add.rectangle(x, 230, 260, 300, 0x000000, 0).setStrokeStyle(2, isYou ? 0xe8c268 : 0x45405a);
+  // Seat title names the SEAT (Host/Guest), never "Player N" — "Player 1/2" are
+  // the SKIN ids, and sharing those words made a correct per-slot render look
+  // like the owner's character had changed (F7). Seat != skin now.
   var title = this.add
-    .text(x, 108, "Player " + (slot + 1) + (slot === 0 ? " (host)" : "") + (isYou ? "  \u2014 YOU" : ""), {
+    .text(x, 108, (CS ? CS.seatLabel(slot, this.ownSlot) : (slot === 0 ? "Host" : "Guest") + (isYou ? "  \u2014 YOU" : "")), {
       fontFamily: FONT,
       fontSize: "16px",
       color: isYou ? GOLD : INK,
