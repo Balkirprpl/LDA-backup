@@ -252,15 +252,66 @@ OnlineLobby.copyLink = function () {
     ? L.shareableLink(window.location.origin, window.location.pathname, this.myCode)
     : window.location.href;
   var scene = this;
-  function fallback() {
-    scene.setStatus("Share this link:\n" + link, GOLD);
+
+  // Transient button feedback: flip the label to "Copied!" / "Press Ctrl+C",
+  // then revert to the original after a moment. A generation token makes sure a
+  // stale revert can't clobber the label a newer click set.
+  var ORIG = "Copy invite link";
+  function flashButton(label) {
+    if (!scene.copyBtn) return;
+    var gen = (scene._copyGen = (scene._copyGen || 0) + 1);
+    scene.copyBtn.setText(label);
+    if (scene.time) {
+      scene.time.delayedCall(1600, function () {
+        if (scene.copyBtn && scene._copyGen === gen) scene.copyBtn.setText(ORIG);
+      });
+    }
   }
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(link).then(function () {
-      scene.setStatus("Invite link copied!\n" + link, OK);
-    }, fallback);
+  function done(ok) {
+    var fb = L ? L.copyFeedback(ok) : { button: ok ? "Copied!" : "Press Ctrl+C", status: ok ? "Invite link copied!" : "Copy the link:" };
+    flashButton(fb.button);
+    scene.setStatus(fb.status + "\n" + link, ok ? OK : GOLD);
+  }
+
+  // Fallback: a temporary off-screen <textarea> + execCommand('copy'). Works in
+  // the NON-secure (http) contexts where navigator.clipboard is undefined; if
+  // execCommand is unsupported/blocked it returns false and we leave the link
+  // selected so the user can press Ctrl+C.
+  function execFallback() {
+    var ok = false;
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = link;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.top = "-1000px";
+      ta.style.left = "0";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      try { ta.setSelectionRange(0, link.length); } catch (e) {} // iOS/Safari
+      ok = !!(document.execCommand && document.execCommand("copy"));
+      document.body.removeChild(ta);
+    } catch (e) {
+      ok = false;
+    }
+    done(ok);
+  }
+
+  var method = L ? L.clipboardMethod(typeof navigator !== "undefined" ? navigator : null) : "exec";
+  if (method === "async") {
+    try {
+      // writeText can REJECT (handled by the .then reject arg) or THROW
+      // synchronously (caught below); either way we drop to the exec fallback.
+      navigator.clipboard.writeText(link).then(function () {
+        done(true);
+      }, execFallback);
+    } catch (e) {
+      execFallback();
+    }
   } else {
-    fallback();
+    execFallback();
   }
 };
 

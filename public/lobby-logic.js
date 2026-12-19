@@ -116,11 +116,44 @@
     return derivedSlot;
   }
 
+  // --- copy-to-clipboard strategy (F15) -----------------------------------
+  //
+  // THE BUG: "Copy invite link" put nothing on the clipboard when testing over
+  // http:// (localhost/LAN). The async Clipboard API (navigator.clipboard) only
+  // exists in a SECURE context (https, or a localhost origin treated as secure);
+  // over plain http it is undefined, so writeText was never called and there was
+  // no fallback — the user got only a status line.
+  //
+  // clipboardMethod(nav) picks the best available path from a navigator-like
+  // object, kept pure so the decision is unit-testable with no browser:
+  //   "async" -> navigator.clipboard.writeText is callable (secure context)
+  //   "exec"  -> fall back to a <textarea> + document.execCommand('copy')
+  // The scene still guards the async call in try/catch (writeText can reject OR
+  // throw synchronously) and drops to "exec" on any failure; "exec" can itself
+  // fail (execCommand returns false), after which the UI leaves the link
+  // selected for a manual Ctrl+C.
+  function clipboardMethod(nav) {
+    if (nav && nav.clipboard && typeof nav.clipboard.writeText === "function") {
+      return "async";
+    }
+    return "exec";
+  }
+
+  // copyFeedback(ok) -> the transient button label + status line for a copy
+  // attempt's outcome. Pure so the exact words are pinned by a test.
+  function copyFeedback(ok) {
+    return ok
+      ? { button: "Copied!", status: "Invite link copied!" }
+      : { button: "Press Ctrl+C", status: "Couldn't copy automatically \u2014 the link is selected, press Ctrl+C:" };
+  }
+
   return {
     parseRoomCode: parseRoomCode,
     roomErrorMessage: roomErrorMessage,
     shareableLink: shareableLink,
     resolveOwnSlot: resolveOwnSlot,
+    clipboardMethod: clipboardMethod,
+    copyFeedback: copyFeedback,
     // Exposed for tests / UI that want the raw map or the known reason set.
     ERROR_MESSAGES: MESSAGES,
   };
