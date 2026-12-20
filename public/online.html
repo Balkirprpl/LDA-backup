@@ -15,8 +15,19 @@
       it can be unit-tested without a browser.
     -->
     <style>
-        html, body { height: 100%; margin: 0; background: #0d0a14; }
-        #main { width: 100%; height: 100%; }
+        html, body {
+            height: 100%; margin: 0; background: #0d0a14;
+            display: flex; align-items: center; justify-content: center;
+        }
+        /* Cap #main at the canvas's native 1024x620 so Phaser's Scale.FIT
+           never UPSCALES on large/desktop monitors (which ballooned the HUD
+           buttons/text). On smaller viewports width/height:100% lets FIT scale
+           DOWN as before; max-* + auto margins keep it centred either way. */
+        #main {
+            width: 100%; height: 100%;
+            max-width: 1024px; max-height: 620px;
+            margin: auto;
+        }
     </style>
 </head>
 
