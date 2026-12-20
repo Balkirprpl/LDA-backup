@@ -115,9 +115,61 @@ const BULLET_BLOCKERS = BLOCKERS.filter((b) => !b.name.startsWith("lake"));
 // local instead.
 const PLAYER_HALF = { w: 11, h: 18 };
 
+// Does the line segment (x0,y0)->(x1,y1) touch the axis-aligned rect `r`
+// ({left,right,top,bottom})? Liang-Barsky parametric clip: clip the segment's
+// t-parameter [0,1] to each of the rect's four slabs; an intersection remains
+// iff the surviving interval is non-empty (t0 <= t1). INCLUSIVE on the edges —
+// a segment that merely grazes a face counts as touching, matching the bullet
+// rule that a graze against a wall face stops the shot (pointInBulletBlocker is
+// inclusive too). Pure geometry, no behaviour — cheap to call per swing.
+function segmentIntersectsRect(x0, y0, x1, y1, r) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  let t0 = 0;
+  let t1 = 1;
+  // [direction-coefficient p, distance-to-edge q] for the four half-planes.
+  const edges = [
+    [-dx, x0 - r.left],
+    [dx, r.right - x0],
+    [-dy, y0 - r.top],
+    [dy, r.bottom - y0],
+  ];
+  for (const [p, q] of edges) {
+    if (p === 0) {
+      // Parallel to this slab: outside it (q<0) means no intersection at all.
+      if (q < 0) return false;
+    } else {
+      const t = q / p;
+      if (p < 0) {
+        if (t > t1) return false; // enters the slab after it has already exited
+        if (t > t0) t0 = t;
+      } else {
+        if (t < t0) return false; // exits the slab before it has entered
+        if (t < t1) t1 = t;
+      }
+    }
+  }
+  return t0 <= t1;
+}
+
+// Line-of-sight predicate: does the segment cross ANY bullet-blocking wall
+// (platforms + pilars, NOT lake — the SAME rects bullets test)? Used by the
+// melee swing's LOS gate (F13) so a swing cannot connect THROUGH a wall. Lakes
+// are deliberately excluded: players cannot stand in a lake (BLOCKERS includes
+// lake for movement), so there is never a swing with a lake strictly between
+// two player centres — lake occlusion is moot, exactly as for bullets.
+function segmentHitsBulletBlocker(x0, y0, x1, y1) {
+  for (const b of BULLET_BLOCKERS) {
+    if (segmentIntersectsRect(x0, y0, x1, y1, b)) return true;
+  }
+  return false;
+}
+
 module.exports = {
   BLOCKERS,
   BULLET_BLOCKERS, // platforms + pilars only (NO lake) — the O6 bullet-vs-world set
   PLAYER_HALF, // player body half-extents; the shared body constant (see above)
   SOURCE, // raw [name, cx, cy, w, h] rows, for tests / auditing the transcription
+  segmentIntersectsRect, // generic segment-vs-AABB (Liang-Barsky), inclusive edges
+  segmentHitsBulletBlocker, // F13 melee LOS: segment crosses a platform/pilar?
 };

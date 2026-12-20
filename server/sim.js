@@ -138,7 +138,7 @@
 // and the O7c client never break) and a new `swingCooldownMs` is added — see
 // snapshot() and porc/agent-files/dev/f5a-design-flags.md.
 
-const { BLOCKERS, BULLET_BLOCKERS, PLAYER_HALF } = require("./geometry");
+const { BLOCKERS, BULLET_BLOCKERS, PLAYER_HALF, segmentHitsBulletBlocker } = require("./geometry");
 
 const TICK_HZ = 30;
 const TICK_MS = 1000 / TICK_HZ; // ~33.33ms
@@ -426,6 +426,10 @@ function performSwing(room, slot, p, kills) {
     // Arc gate (skipped only when essentially overlapping, where the angle is
     // undefined): the opponent must be inside the frontal cone around the aim.
     if (dist > 1e-6 && angDiff(aim, Math.atan2(dy, dx)) > SWING_HALF_ANGLE) continue;
+    // Line-of-sight gate (F13): a bullet-blocking wall (platform/pilar, NOT
+    // lake) between the two centres blocks the swing, so players within range +
+    // arc still can't melee THROUGH a thin wall. Same rects bullets test.
+    if (segmentHitsBulletBlocker(p.sim.x, p.sim.y, victim.sim.x, victim.sim.y)) continue;
     victim.hp -= SWING_DAMAGE;
     if (victim.hp < 0) victim.hp = 0;
     if (victim.hp <= 0 && kills) kills.push(slot);
@@ -783,6 +787,7 @@ module.exports = {
   respawnRound,
   winnerSlot,
   pointInBulletBlocker,
+  segmentHitsBulletBlocker,
   pointHitsBody,
   snapshot,
   matches,
