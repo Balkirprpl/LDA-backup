@@ -24,15 +24,106 @@
            buttons/text). On smaller viewports width/height:100% lets FIT scale
            DOWN as before; max-* + auto margins keep it centred either way. */
         #main {
+            position: relative; /* anchor the F19 control overlay */
             width: 100%; height: 100%;
             max-width: 1024px; max-height: 620px;
             margin: auto;
+        }
+        /* F19 — in fullscreen the F17 cap is bypassed on purpose so Scale.FIT
+           fills the whole screen. #main is the fullscreened element, so the
+           controls (its children) stay visible. */
+        #main:fullscreen,
+        #main:-webkit-full-screen {
+            max-width: none; max-height: none;
+            width: 100vw; height: 100vh;
+        }
+
+        /* F19 — unobtrusive corner controls over the canvas. pointer-events is
+           re-enabled only on the buttons so the rest of the canvas still
+           receives mouse aim. */
+        .game-controls {
+            position: absolute;
+            top: 10px; left: 10px; right: 10px;
+            z-index: 20;
+            display: flex;
+            justify-content: space-between;
+            pointer-events: none;
+            font-family: "Trebuchet MS", "Segoe UI", Arial, sans-serif;
+        }
+        .game-controls .ctl {
+            pointer-events: auto;
+            appearance: none;
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4em;
+            padding: 0.4rem 0.75rem;
+            font-size: 0.8rem;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            color: #f4ead6;
+            background: rgba(13, 10, 20, 0.55);
+            border: 1px solid rgba(232, 194, 104, 0.45);
+            border-radius: 8px;
+            cursor: pointer;
+            opacity: 0.6;
+            transition: opacity 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+            text-decoration: none;
+        }
+        .game-controls .ctl:hover,
+        .game-controls .ctl:focus-visible {
+            opacity: 1;
+            background: rgba(13, 10, 20, 0.85);
+            border-color: #e8c268;
+            outline: none;
         }
     </style>
 </head>
 
 <body>
-    <div id="main"></div>
+    <div id="main">
+        <!-- F19 — page-level controls layered over the Phaser canvas. Kept
+             inside #main so they remain visible when #main is fullscreened. -->
+        <div class="game-controls">
+            <a class="ctl" href="index.html" title="Leave the game and return to the menu">&larr; Menu</a>
+            <button type="button" class="ctl" id="fsBtn" title="Toggle fullscreen">&#9974; Fullscreen</button>
+        </div>
+    </div>
+    <!-- F19 — fullscreen toggle. Classic script so it runs independently of the
+         online.js module. Fullscreens #main (bypassing the F17 cap via the
+         #main:fullscreen CSS), toggles the label, and nudges Phaser's Scale.FIT
+         to re-fit by dispatching a window resize (no online.js change needed). -->
+    <script>
+        (function () {
+            var main = document.getElementById("main");
+            var btn = document.getElementById("fsBtn");
+            if (!main || !btn) return;
+
+            function fsElement() {
+                return document.fullscreenElement || document.webkitFullscreenElement || null;
+            }
+            function enter() {
+                if (main.requestFullscreen) return main.requestFullscreen();
+                if (main.webkitRequestFullscreen) return main.webkitRequestFullscreen();
+            }
+            function exit() {
+                if (document.exitFullscreen) return document.exitFullscreen();
+                if (document.webkitExitFullscreen) return document.webkitExitFullscreen();
+            }
+            btn.addEventListener("click", function () {
+                try { fsElement() ? exit() : enter(); } catch (e) { /* unsupported */ }
+            });
+            function sync() {
+                var on = !!fsElement();
+                btn.innerHTML = (on ? "\u26F6 Exit fullscreen" : "\u26F6 Fullscreen");
+                // Let Phaser's ScaleManager (FIT) recompute against the new size.
+                setTimeout(function () {
+                    window.dispatchEvent(new Event("resize"));
+                }, 60);
+            }
+            document.addEventListener("fullscreenchange", sync);
+            document.addEventListener("webkitfullscreenchange", sync);
+        })();
+    </script>
     <script src="//cdn.jsdelivr.net/npm/phaser@3.19.0/dist/phaser.min.js"></script>
     <!-- socket.io client bundle, auto-served by the server (same origin). -->
     <script src="/socket.io/socket.io.js"></script>
