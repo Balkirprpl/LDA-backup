@@ -19,21 +19,26 @@
             height: 100%; margin: 0; background: #0d0a14;
             display: flex; align-items: center; justify-content: center;
         }
-        /* Cap #main at the canvas's native 1024x620 so Phaser's Scale.FIT
-           never UPSCALES on large/desktop monitors (which ballooned the HUD
-           buttons/text). On smaller viewports width/height:100% lets FIT scale
-           DOWN as before; max-* + auto margins keep it centred either way. */
-        #main {
-            position: relative; /* anchor the F19 control overlay */
+        /* #stage wraps the Phaser canvas (#main) AND the F19 controls, and is
+           the element we fullscreen. Capping #stage at the native 1024x620
+           keeps the F17 fix: Scale.FIT fits to #main (= #stage's inner box) so
+           it never UPSCALES on large monitors; on smaller viewports it scales
+           DOWN; auto margins centre it. The controls live OUTSIDE #main (not as
+           children of Phaser's parent) so Phaser's canvas can never cover or
+           swallow their clicks. */
+        #stage {
+            position: relative; /* anchor the control overlay */
             width: 100%; height: 100%;
             max-width: 1024px; max-height: 620px;
             margin: auto;
         }
+        #main { width: 100%; height: 100%; }
+
         /* F19 — in fullscreen the F17 cap is bypassed on purpose so Scale.FIT
-           fills the whole screen. #main is the fullscreened element, so the
-           controls (its children) stay visible. */
-        #main:fullscreen,
-        #main:-webkit-full-screen {
+           fills the whole screen. #stage is the fullscreened element, so BOTH
+           the canvas and the controls stay visible. */
+        #stage:fullscreen,
+        #stage:-webkit-full-screen {
             max-width: none; max-height: none;
             width: 100vw; height: 100vh;
         }
@@ -44,7 +49,7 @@
         .game-controls {
             position: absolute;
             top: 10px; left: 10px; right: 10px;
-            z-index: 20;
+            z-index: 30;
             display: flex;
             justify-content: space-between;
             pointer-events: none;
@@ -80,38 +85,62 @@
 </head>
 
 <body>
-    <div id="main">
-        <!-- F19 — page-level controls layered over the Phaser canvas. Kept
-             inside #main so they remain visible when #main is fullscreened. -->
+    <!-- #stage holds the Phaser canvas (#main) + the F19 controls; it is the
+         element we fullscreen so both stay visible. The controls are SIBLINGS
+         of #main, not children of Phaser's parent, so the canvas can never
+         cover them or swallow their clicks. -->
+    <div id="stage">
+        <div id="main"></div>
         <div class="game-controls">
             <a class="ctl" href="index.html" title="Leave the game and return to the menu">&larr; Menu</a>
             <button type="button" class="ctl" id="fsBtn" title="Toggle fullscreen">&#9974; Fullscreen</button>
         </div>
     </div>
     <!-- F19 — fullscreen toggle. Classic script so it runs independently of the
-         online.js module. Fullscreens #main (bypassing the F17 cap via the
-         #main:fullscreen CSS), toggles the label, and nudges Phaser's Scale.FIT
-         to re-fit by dispatching a window resize (no online.js change needed). -->
+         online.js module. Fullscreens #stage (bypassing the F17 cap via the
+         #stage:fullscreen CSS), toggles the label on fullscreenchange, and
+         nudges Phaser's Scale.FIT to re-fit via a window resize. The request is
+         invoked DIRECTLY in the click handler (user-gesture context) and its
+         Promise rejection is caught + logged, so a failure is never silent. -->
     <script>
         (function () {
-            var main = document.getElementById("main");
+            var stage = document.getElementById("stage");
             var btn = document.getElementById("fsBtn");
-            if (!main || !btn) return;
+            if (!stage || !btn) return;
 
             function fsElement() {
-                return document.fullscreenElement || document.webkitFullscreenElement || null;
+                return document.fullscreenElement || document.webkitFullscreenElement ||
+                       document.msFullscreenElement || null;
             }
-            function enter() {
-                if (main.requestFullscreen) return main.requestFullscreen();
-                if (main.webkitRequestFullscreen) return main.webkitRequestFullscreen();
+            function requestFs(el) {
+                var fn = el.requestFullscreen || el.webkitRequestFullscreen ||
+                         el.msRequestFullscreen;
+                return fn ? fn.call(el) : undefined; // may return a Promise or undefined
             }
-            function exit() {
-                if (document.exitFullscreen) return document.exitFullscreen();
-                if (document.webkitExitFullscreen) return document.webkitExitFullscreen();
+            function exitFs() {
+                var fn = document.exitFullscreen || document.webkitExitFullscreen ||
+                         document.msExitFullscreen;
+                return fn ? fn.call(document) : undefined;
             }
+
             btn.addEventListener("click", function () {
-                try { fsElement() ? exit() : enter(); } catch (e) { /* unsupported */ }
+                try {
+                    // Called synchronously in the click = valid user gesture.
+                    var p = fsElement() ? exitFs() : requestFs(stage);
+                    if (p && typeof p.catch === "function") {
+                        p.catch(function (err) {
+                            console.error("[F19] fullscreen request rejected:", err);
+                        });
+                    } else if (p === undefined &&
+                               !(stage.requestFullscreen || stage.webkitRequestFullscreen ||
+                                 stage.msRequestFullscreen)) {
+                        console.error("[F19] Fullscreen API not supported on this browser/device.");
+                    }
+                } catch (e) {
+                    console.error("[F19] fullscreen toggle threw:", e);
+                }
             });
+
             function sync() {
                 var on = !!fsElement();
                 btn.innerHTML = (on ? "\u26F6 Exit fullscreen" : "\u26F6 Fullscreen");
@@ -122,6 +151,7 @@
             }
             document.addEventListener("fullscreenchange", sync);
             document.addEventListener("webkitfullscreenchange", sync);
+            document.addEventListener("MSFullscreenChange", sync);
         })();
     </script>
     <script src="//cdn.jsdelivr.net/npm/phaser@3.19.0/dist/phaser.min.js"></script>
